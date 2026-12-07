@@ -18,7 +18,10 @@
 #define AM_DIT_QK_NORM_EPS 1e-6f
 #define AM_DIT_CROSS_TOKENS 257
 #define AM_DIT_MAX_LATENTS 4092
-#define AM_DIT_ATTN_TILE 32
+#define AM_DIT_ATTN_QUERIES_PER_SIMDGROUP 16u
+#define AM_DIT_PACK_HEADS_PER_GROUP 4u
+#define AM_DIT_NORM_MODE_MASK 3u
+#define AM_DIT_NORM_DENSE_LOCAL 4u
 
 typedef struct {
     unsigned int length;

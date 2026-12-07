@@ -261,24 +261,31 @@ kernel void am_same_l_swa(
     output[query_token * row + head + lane] = out1 / sum1 - out2 / sum2;
 }
 
-[[host_name("am_same_l_glu")]]
-kernel void am_same_l_glu(
-    const device float* input [[buffer(0)]], device float* output [[buffer(1)]],
-    constant uint& tokens [[buffer(2)]], constant uint& sinusoidal [[buffer(3)]],
-    uint i [[thread_position_in_grid]]
-) {
-    if (i >= tokens * ff_inner) return;
-    const uint value_index = i + (i / ff_inner) * ff_inner;
-    const float gate = input[value_index + ff_inner];
-    float activated;
-    if (sinusoidal) {
-        activated = precise::sin(gate * M_PI_F);
-    } else {
-        const float sigmoid_tail = precise::divide(1.0f, 1.0f + precise::exp(abs(gate)));
-        activated = gate * (gate < 0.0f ? sigmoid_tail : 1.0f - sigmoid_tail);
+struct GateActivation {
+    bool sinusoidal;
+
+    float operator()(float gate) const {
+        #pragma clang fp contract(off)
+        if (sinusoidal)
+            return precise::sin(gate * M_PI_F);
+        const float tail = precise::divide(1.0f, 1.0f + precise::exp(abs(gate)));
+        return gate * (gate < 0.0f ? tail : 1.0f - tail);
     }
-    output[i] = input[value_index] * activated;
+};
+
+#define AM_SAME_L_GLU_PROJ(name, step, relaxed) \
+[[host_name(#name)]] \
+kernel void name(device float* input [[buffer(0)]], device float* weights [[buffer(1)]], \
+    device float* out [[buffer(2)]], const device float* bias [[buffer(3)]], \
+    constant uint& rows [[buffer(4)]], constant uint& sinusoidal [[buffer(5)]], \
+    uint2 group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]]) { \
+    am_gemm_glu<float, AM_SAME_L_DIM, AM_SAME_L_FF_INNER, step, relaxed>( \
+        input, weights, out, bias, rows, group, simd, GateActivation{bool(sinusoidal)}); \
 }
+
+AM_SAME_L_GLU_PROJ(am_same_l_glu_proj_fp32, 64, false)
+AM_SAME_L_GLU_PROJ(am_same_l_glu_proj_fast, 16, true)
+#undef AM_SAME_L_GLU_PROJ
 
 // The MLX GPU fixtures use relaxed float matrix products. One workgroup
 // cooperatively loads each valid 32-key tile once for both differential paths.

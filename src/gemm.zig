@@ -9,6 +9,8 @@ pub const residual = abi.AM_GEMM_RESIDUAL;
 
 pub const Variant = enum {
     am_gemm_f16_nax,
+    am_gemm_f16_nax_short,
+    am_gemm_f16_nax_step128,
     am_gemm_f16_nax_residual,
     am_gemm_f16_f32_nax,
     am_gemm_f32,
@@ -70,7 +72,8 @@ pub fn dispatch(ctx: metal.MetalCtx, kernel: Kernel, p: Params, a: metal.BufferS
     // Metal requires a valid buffer here even when the shader skips bias.
     (bias_buf orelse a).setOn(ctx, 3);
     ctx.setBytes(std.mem.asBytes(&params), 4);
-    ctx.dispatchThreadgroups(kernel.id, .{ std.math.divCeil(u32, p.N, 64) catch unreachable, std.math.divCeil(u32, p.M, 64) catch unreachable, 1 }, .{ 128, 1, 1 });
+    const tile_m: u32 = if (kernel.variant == .am_gemm_f16_nax_short) 32 else 64;
+    ctx.dispatchThreadgroups(kernel.id, .{ std.math.divCeil(u32, p.N, 64) catch unreachable, std.math.divCeil(u32, p.M, tile_m) catch unreachable, 1 }, .{ 128, 1, 1 });
 }
 
 pub fn tflops(p: Params, gpu_ms: f64) f64 {

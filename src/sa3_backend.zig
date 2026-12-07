@@ -76,8 +76,8 @@ pub const Backend = struct {
         const rows = batch * (length + dit.NUM_MEMORY_TOKENS);
         const same_length = if (config.pcm != null) length else @min(length, codec.kernel_size);
         const same_bytes = same_length * 4 * (codec.SUB_CHUNK_SIZE *
-            (2 * codec.DIM + 3 * codec.FF_INNER + codec.ROPE_DIMS) + codec.STRIDE * codec.OUT_CHANNELS);
-        const dit_bytes = 2 * (rows * (2 * dit.IO_CHANNELS + 8 * dit.EMBED_DIM + 3 * dit.FF_INNER) +
+            (7 * codec.DIM + codec.FF_INNER + codec.ROPE_DIMS) + codec.STRIDE * codec.OUT_CHANNELS);
+        const dit_bytes = 2 * (rows * (2 * dit.IO_CHANNELS + 13 * dit.EMBED_DIM + dit.FF_INNER) +
             dit.DEPTH * batch * (3 * cond.cross_tokens + if (config.paint != null) length else 1) * dit.EMBED_DIM);
         return .{
             .weight_bytes = self.weight_bytes,

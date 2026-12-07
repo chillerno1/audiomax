@@ -381,7 +381,8 @@ pub const T5Gemma = struct {
     }
 
     pub fn encode(self: *T5Gemma, ctx: MetalCtx, prompts: []const []const u8, max_len: usize) !TimedOutput {
-        try ctx.begin(false);
+        // encodeInto fences dependent passes and can overlap Q/K/V and gate/up.
+        try ctx.begin(true);
         errdefer ctx.discard();
         const output = try self.encodeInto(ctx, prompts, max_len);
         return .{

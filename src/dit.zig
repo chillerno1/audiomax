@@ -157,7 +157,7 @@ const Scratch = struct {
             layout.take(rows * C), // conv
             layout.take(rows * E), // hidden
             layout.take(prep_rows * E), // norm or first context MLP
-            layout.take(@max(rows * 2 * F, context_rows * 3 * E)), // linear projection
+            layout.take(@max(rows * 5 * E, context_rows * 3 * E)), // linear projection
             layout.take(rows * 5 * E), // head_tiles self QKV or cross Q
             layout.take(rows * E), // attention
             layout.take(rows * F), // GLU
@@ -230,17 +230,19 @@ pub const PreparedContext = struct {
 const Kernel = enum {
     am_dit_copy,
     am_dit_silu,
-    am_dit_glu,
+    am_dit_glu_proj,
     am_dit_global,
     am_dit_norm,
     am_dit_residual,
-    am_dit_add_local,
+    am_dit_norm_residual,
+    am_dit_norm_local,
     am_dit_transpose,
     am_dit_conv_residual,
     am_dit_prepend,
     am_dit_strip,
     am_dit_pack,
     am_dit_attention,
+    am_dit_attention_short,
 };
 
 const Modulation = enum(u32) { self, ff, none };
@@ -251,6 +253,8 @@ pub const DiT = struct {
     conditioner: conditioner.Conditioner,
     kernels: [@typeInfo(Kernel).@"enum".field_names.len]metal.KernelId,
     linear: gemm.Kernel,
+    short_linear: gemm.Kernel,
+    long_linear: gemm.Kernel,
     top: [top_specs.len]Region = undefined,
     layers: [DEPTH][layer_specs.len]Region = undefined,
     frequencies: [TIMESTEP_FEAT_DIM / 2]f32,
@@ -265,6 +269,8 @@ pub const DiT = struct {
             .conditioner = try conditioner.Conditioner.init(&bundle, frequencies),
             .kernels = undefined,
             .linear = try gemm.Kernel.load(ctx, .am_gemm_f16_nax),
+            .short_linear = try gemm.Kernel.load(ctx, .am_gemm_f16_nax_short),
+            .long_linear = try gemm.Kernel.load(ctx, .am_gemm_f16_nax_step128),
             .frequencies = frequencies,
         };
         for (&model.frequencies) |*f| f.* = (f.* * 2.0) * std.math.pi;
@@ -301,7 +307,14 @@ pub const DiT = struct {
     }
 
     fn mat(self: *DiT, ctx: MetalCtx, rows: u32, k: u32, n: u32, a: Slice, w: Slice, out: Slice, bias: ?Slice) !void {
-        try gemm.dispatch(ctx, self.linear, .{ .M = rows, .N = n, .K = k, .flags = 0 }, a, w, out, bias);
+        // Small projections and timestep embeddings use the general tile.
+        const kernel = if (k < E or rows < 32)
+            self.linear
+        else if (rows <= 256)
+            self.short_linear
+        else
+            self.long_linear;
+        try gemm.dispatch(ctx, kernel, .{ .M = rows, .N = n, .K = k, .flags = 0 }, a, w, out, bias);
         ctx.barrier();
     }
 
@@ -329,7 +342,7 @@ pub const DiT = struct {
         self.launch(ctx, .am_dit_pack, &.{ in, qnorm, knorm, out }, abi.AMDitPack{
             .length = length,
             .mode = @backingInt(mode),
-        }, .{ shape_batch * H, length, chunks }, 32);
+        }, .{ shape_batch * H / abi.AM_DIT_PACK_HEADS_PER_GROUP, length, chunks }, 32 * abi.AM_DIT_PACK_HEADS_PER_GROUP);
     }
 
     /// Encodes context and per-layer caches once. Input tensors may be released
@@ -371,11 +384,13 @@ pub const DiT = struct {
         prepared.owner = self;
     }
 
-    fn normalize(self: *DiT, ctx: MetalCtx, hidden: Slice, weight_buf: Slice, global: Slice, layer: Slice, out: Slice, shape: Shape, mode: Modulation) void {
-        self.launch(ctx, .am_dit_norm, &.{ hidden, weight_buf, global, layer, out }, abi.AMDitRows{
-            .latent = shape.latent,
-            .mode = @backingInt(mode),
-        }, .{ shape.batch * (shape.latent + M), 1, 1 }, E / 4);
+    fn normalize(self: *DiT, ctx: MetalCtx, kernel: Kernel, hidden: Slice, weight_buf: Slice, global: Slice, layer: Slice, out: Slice, shape: Shape, mode: Modulation, projection: Slice, local: ?Slice, dense: bool) void {
+        const params = abi.AMDitRows{ .latent = shape.latent, .mode = @backingInt(mode) | (if (dense) @as(u32, abi.AM_DIT_NORM_DENSE_LOCAL) else 0) };
+        for ([_]Slice{ hidden, weight_buf, global, layer, out }, 0..) |slice, i| slice.setOn(ctx, @intCast(i));
+        ctx.setBytes(std.mem.asBytes(&params), 5);
+        projection.setOn(ctx, 6);
+        (local orelse hidden).setOn(ctx, 7);
+        self.dispatch(ctx, kernel, .{ shape.batch * (shape.latent + M), 1, 1 }, E / 4);
     }
 
     fn residual(self: *DiT, ctx: MetalCtx, hidden: Slice, proj: Slice, global: Slice, layer: Slice, shape: Shape, mode: Modulation) void {
@@ -387,12 +402,14 @@ pub const DiT = struct {
 
     fn attention(self: *DiT, ctx: MetalCtx, q: Slice, kv: Slice, out: Slice, shape: Shape, cross: bool) void {
         const seq = shape.latent + M;
-        const tile: comptime_int = abi.AM_DIT_ATTN_TILE;
-        self.launch(ctx, .am_dit_attention, &.{ q, kv, out }, abi.AMDitAttention{
+        const short = seq <= 128;
+        const simdgroups: u32 = if (short) 2 else 4;
+        const tile = simdgroups * abi.AM_DIT_ATTN_QUERIES_PER_SIMDGROUP;
+        self.launch(ctx, if (short) .am_dit_attention_short else .am_dit_attention, &.{ q, kv, out }, abi.AMDitAttention{
             .queries = seq,
             .keys = if (cross) Tc else seq,
             .cross = @intFromBool(cross),
-        }, .{ (seq + tile - 1) / tile, shape.batch * H, 1 }, 32);
+        }, .{ (seq + tile - 1) / tile, shape.batch * H, 1 }, simdgroups * 32);
     }
 
     /// Encodes one FP16 velocity prediction. x and out_v are [B, C, T].
@@ -448,25 +465,22 @@ pub const DiT = struct {
 
         for (0..DEPTH) |i| {
             const gates = self.blockWeight(i, .to_scale_shift_gate);
-            self.normalize(ctx, hidden, self.blockWeight(i, .@"pre_norm.weight"), modulation, gates, norm, shape, .self);
+            self.normalize(ctx, .am_dit_norm, hidden, self.blockWeight(i, .@"pre_norm.weight"), modulation, gates, norm, shape, .self, proj, null, false);
             try self.mat(ctx, rows, E, 5 * E, norm, self.blockWeight(i, .@"self_attn.to_qkv.weight"), proj, null);
             self.pack(ctx, .self, b, length + M, proj, self.blockWeight(i, .@"self_attn.q_norm.weight"), self.blockWeight(i, .@"self_attn.k_norm.weight"), head_tiles);
             self.attention(ctx, head_tiles, head_tiles, attn, shape, false);
             try self.mat(ctx, rows, E, E, attn, self.blockWeight(i, .@"self_attn.to_out.weight"), proj, null);
-            self.residual(ctx, hidden, proj, modulation, gates, shape, .self);
 
-            self.normalize(ctx, hidden, self.blockWeight(i, .@"cross_attend_norm.weight"), modulation, gates, norm, shape, .none);
+            self.normalize(ctx, .am_dit_norm_residual, hidden, self.blockWeight(i, .@"cross_attend_norm.weight"), modulation, gates, norm, shape, .none, proj, null, false);
             try self.mat(ctx, rows, E, 2 * E, norm, self.blockWeight(i, .@"cross_attn.to_q.weight"), proj, null);
             const q_norm = self.blockWeight(i, .@"cross_attn.q_norm.weight");
             self.pack(ctx, .cross_q, b, length + M, proj, q_norm, q_norm, head_tiles);
             self.attention(ctx, head_tiles, prepared.layerSlice(prepared.cross_region, i), attn, shape, true);
             try self.mat(ctx, rows, E, E, attn, self.blockWeight(i, .@"cross_attn.to_out.weight"), proj, null);
-            self.residual(ctx, hidden, proj, modulation, gates, shape, .none);
-
-            self.launch(ctx, .am_dit_add_local, &.{ hidden, prepared.layerSlice(prepared.local_region, i) }, abi.AMDitRows{ .latent = length, .mode = @intFromBool(prepared.dense_local) }, .{ E / 128, b * length, 1 }, 128);
-            self.normalize(ctx, hidden, self.blockWeight(i, .@"ff_norm.weight"), modulation, gates, norm, shape, .ff);
-            try self.mat(ctx, rows, E, 2 * F, norm, self.blockWeight(i, .@"ff.ff.0.proj.weight"), proj, self.blockWeight(i, .@"ff.ff.0.proj.bias"));
-            self.launch(ctx, .am_dit_glu, &.{ proj, glu }, {}, .{ F / 128, rows, 1 }, 128);
+            self.normalize(ctx, .am_dit_norm_local, hidden, self.blockWeight(i, .@"ff_norm.weight"), modulation, gates, norm, shape, .ff, proj, prepared.layerSlice(prepared.local_region, i), prepared.dense_local);
+            self.launch(ctx, .am_dit_glu_proj, &.{
+                norm, self.blockWeight(i, .@"ff.ff.0.proj.weight"), glu, self.blockWeight(i, .@"ff.ff.0.proj.bias"),
+            }, rows, .{ F / 64, (rows + 63) / 64, 1 }, 128);
             try self.mat(ctx, rows, F, E, glu, self.blockWeight(i, .@"ff.ff.2.weight"), proj, self.blockWeight(i, .@"ff.ff.2.bias"));
             self.residual(ctx, hidden, proj, modulation, gates, shape, .ff);
         }

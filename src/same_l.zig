@@ -121,7 +121,7 @@ const Kernels = struct {
     rope_table: metal.KernelId,
     qk: metal.KernelId,
     swa: metal.KernelId,
-    glu: metal.KernelId,
+    glu_proj: metal.KernelId,
 
     fn load(ctx: Ctx, precision: Precision) !Kernels {
         var kernels: Kernels = undefined;
@@ -135,6 +135,11 @@ const Kernels = struct {
                     switch (precision) {
                         .fp32 => "am_same_l_swa",
                         .mlx_gpu_fixture => "am_same_l_swa_mlx",
+                    }
+                else if (comptime std.mem.eql(u8, name, "glu_proj"))
+                    switch (precision) {
+                        .fp32 => "am_same_l_glu_proj_fp32",
+                        .mlx_gpu_fixture => "am_same_l_glu_proj_fast",
                     }
                 else
                     "am_same_l_" ++ name;
@@ -163,7 +168,7 @@ pub const Scratch = struct {
         const sizes = [_]usize{
             tokens * DIM,
             tokens * DIM,
-            tokens * (2 * FF_INNER),
+            tokens * (5 * DIM),
             tokens * FF_INNER,
             latents * (STRIDE * OUT_CHANNELS),
             tokens * ROPE_DIMS,
@@ -304,9 +309,10 @@ const Model = struct {
             try self.linear(ctx, block.attn_out, tokens, DIM, DIM, work, state, true);
 
             self.dyt(ctx, block.ff_norm, tokens, state, work);
-            try self.linear(ctx, block.glu, tokens, 2 * FF_INNER, DIM, work, wide, false);
             const sinusoidal: u32 = @intFromBool(direction == .decode and index >= SIN_START_BLOCK);
-            dispatch(ctx, k.glu, tokens * FF_INNER, .{ wide, glu, tokens, sinusoidal });
+            bind(ctx, .{ work, self.w(block.glu.weight), glu, self.w(block.glu.bias.?), tokens, sinusoidal });
+            ctx.dispatchThreadgroups(k.glu_proj, .{ FF_INNER / 64, (tokens + 63) / 64, 1 }, .{ 128, 1, 1 });
+            ctx.barrier();
             try self.linear(ctx, block.ff_out, tokens, DIM, FF_INNER, glu, state, true);
         }
     }
