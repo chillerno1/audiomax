@@ -135,8 +135,23 @@ pub fn encodeWavBytes(allocator: Allocator, samples: []align(1) const f32, forma
     return bytes;
 }
 
-/// Decodes mono or stereo PCM16 into channels-first stereo, preserving rate.
-pub fn decodeWavBytes(allocator: Allocator, bytes: []const u8) !Audio {
+pub const Pcm = struct {
+    bytes: []const u8,
+    sample_rate: u32,
+    channels: u16,
+
+    pub fn frames(self: Pcm) usize {
+        return self.bytes.len / (self.channels * @sizeOf(i16));
+    }
+
+    pub fn sample(self: Pcm, frame: usize, channel: usize) f32 {
+        const index = frame * self.channels + @min(channel, self.channels - 1);
+        return @as(f32, @floatFromInt(get(i16, self.bytes, index * 2))) / 32767.0;
+    }
+};
+
+/// Validate and borrow the original PCM bytes without allocating a float buffer.
+pub fn inspectPcm(bytes: []const u8) !Pcm {
     if (bytes.len < 12 or !std.mem.eql(u8, bytes[0..4], "RIFF") or !std.mem.eql(u8, bytes[8..12], "WAVE"))
         return error.InvalidWav;
     const riff_size: usize = get(u32, bytes, 4);
@@ -168,15 +183,18 @@ pub fn decodeWavBytes(allocator: Allocator, bytes: []const u8) !Audio {
 
     const block_align = input_channels * @sizeOf(i16);
     if (get(u16, fmt, 12) != block_align or pcm.len % block_align != 0) return error.InvalidWav;
-    const frames = pcm.len / block_align;
+    return .{ .bytes = pcm, .sample_rate = rate, .channels = input_channels };
+}
+
+/// Decodes mono or stereo PCM16 into channels-first stereo, preserving rate.
+pub fn decodeWavBytes(allocator: Allocator, bytes: []const u8) !Audio {
+    const pcm = try inspectPcm(bytes);
+    const frames = pcm.frames();
     const samples = try allocator.alloc(f32, frames * channels);
-    for (0..frames) |frame| {
-        const left = get(i16, pcm, frame * block_align);
-        const right = if (input_channels == 2) get(i16, pcm, frame * block_align + @sizeOf(i16)) else left;
-        samples[frame] = @as(f32, @floatFromInt(left)) / 32767.0;
-        samples[frames + frame] = @as(f32, @floatFromInt(right)) / 32767.0;
+    for (0..channels) |channel| {
+        for (0..frames) |frame| samples[channel * frames + frame] = pcm.sample(frame, channel);
     }
-    return .{ .samples = samples, .sample_rate = rate };
+    return .{ .samples = samples, .sample_rate = pcm.sample_rate };
 }
 
 pub fn writeWav(allocator: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, samples: []align(1) const f32, format: Format) !void {
