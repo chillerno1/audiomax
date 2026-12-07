@@ -8,3 +8,4 @@ pub const envYue2Dir = @import("model_weights.zig").envYue2Dir;
 pub const ar = @import("yue2/ar.zig");
 pub const sampler = @import("yue2/sampler.zig");
 pub const score_guard = @import("yue2/score_guard.zig");
+pub const flow = @import("yue2/flow.zig");
