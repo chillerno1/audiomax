@@ -1,4 +1,14 @@
 #ifndef AM_T5GEMMA_ABI_H
 #define AM_T5GEMMA_ABI_H
 
+#define AM_T5_SEQUENCE 256
+#define AM_T5_HIDDEN 768
+#define AM_T5_HEADS 12
+#define AM_T5_HEAD_DIM 64
+#define AM_T5_INTERMEDIATE 2048
+#define AM_T5_EMBED_SCALE 27.712812921102035f
+#define AM_T5_RMS_EPS 1e-6f
+#define AM_T5_ATTN_SCALE 0.125f
+#define AM_T5_SOFTCAP 50.0f
+
 #endif
