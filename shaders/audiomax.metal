@@ -60,9 +60,12 @@ inline void am_gemm_mpp(
             size_t offset = size_t(row) * p.N + col;
             float value = result[i];
             if (p.flags & AM_GEMM_BIAS) {
-                value += ((p.flags & AM_GEMM_BIAS_F32) || is_same_v<T, float>)
-                    ? static_cast<const device float*>(bias)[col]
-                    : float(static_cast<const device half*>(bias)[col]);
+                if ((p.flags & AM_GEMM_BIAS_F32) || is_same_v<T, float>)
+                    value += static_cast<const device float*>(bias)[col];
+                else if constexpr (is_same_v<T, bfloat>)
+                    value += float(static_cast<const device bfloat*>(bias)[col]);
+                else
+                    value += float(static_cast<const device half*>(bias)[col]);
             }
             if (Residual || (p.flags & AM_GEMM_RESIDUAL)) value += float(C[offset]);
             C[offset] = Out(value);
@@ -86,7 +89,83 @@ AM_MPP_KERNEL(am_gemm_f32, float, float, false, 32, 64)
 AM_MPP_KERNEL(am_gemm_f16_nax_short, half, half, false, 16, 128)
 AM_MPP_KERNEL(am_gemm_f16_nax_step128, half, half, false, 32, 128)
 
+AM_MPP_KERNEL(am_gemm_bf16_nax, bfloat, bfloat, false, 32, 64)
+AM_MPP_KERNEL(am_gemm_bf16_f32_nax, bfloat, float, false, 32, 64)
+
 #undef AM_MPP_KERNEL
+
+// One SIMDgroup per output column. Reuse each weight load for every input row.
+template <typename Out, uint Rows>
+inline void am_gemm_bf16_skinny(
+    const device bfloat* A, const device bfloat* B, device Out* C,
+    const device void* bias, constant AMGemmParams& p, uint col, uint lane
+) {
+    const device bfloat* weights = B + size_t(col) * p.K;
+    float acc[Rows] = {};
+    // Peel the first few elements so even a ragged or offset weight row can
+    // use aligned vector loads through the middle. The final lanes cover the tail.
+    const uint misalignment = uint(reinterpret_cast<ulong>(weights) & 7);
+    const uint lead = min(((8 - misalignment) & 7) / 2, p.K);
+    const uint vectors = (p.K - lead) / 4;
+    const auto w4 = reinterpret_cast<const device bfloat4*>(weights + lead);
+    const bool vector_a = ((reinterpret_cast<ulong>(A + lead) & 7) == 0) && p.K % 4 == 0;
+    for (uint k = lane; k < vectors; k += 32) {
+        const float4 weight = float4(w4[k]);
+        #pragma unroll
+        for (uint row = 0; row < Rows; ++row) {
+            const auto input = A + size_t(row) * p.K + lead;
+            float4 x;
+            if (vector_a) {
+                x = float4(reinterpret_cast<const device bfloat4*>(input)[k]);
+            } else {
+                const auto ptr = input + 4 * k;
+                x = float4(float(ptr[0]), float(ptr[1]), float(ptr[2]), float(ptr[3]));
+            }
+            acc[row] += dot(x, weight);
+        }
+    }
+    const uint edge = lane < lead ? lane : vectors * 4 + lane;
+    if (edge < p.K) {
+        const float weight = float(weights[edge]);
+        #pragma unroll
+        for (uint row = 0; row < Rows; ++row)
+            acc[row] = fma(float(A[size_t(row) * p.K + edge]), weight, acc[row]);
+    }
+    #pragma unroll
+    for (uint row = 0; row < Rows; ++row) {
+        const float sum = simd_sum(acc[row]);
+        if (lane != 0) continue;
+        const size_t index = size_t(row) * p.N + col;
+        float value = sum;
+        if (p.flags & AM_GEMM_BIAS)
+            value += (p.flags & AM_GEMM_BIAS_F32) ? static_cast<const device float*>(bias)[col]
+                                                : float(static_cast<const device bfloat*>(bias)[col]);
+        if (p.flags & AM_GEMM_RESIDUAL) value += float(C[index]);
+        C[index] = Out(value);
+    }
+}
+
+#define AM_BF16_DECODE_KERNEL(name, output) \
+kernel void name( \
+    const device bfloat* A [[buffer(0)]], const device bfloat* B [[buffer(1)]], \
+    device output* C [[buffer(2)]], const device void* bias [[buffer(3)]], \
+    constant AMGemmParams& p [[buffer(4)]], uint group [[threadgroup_position_in_grid]], \
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]] \
+) { \
+    const uint col = group * AM_GEMM_DECODE_COLS + simd; \
+    if (col >= p.N) return; \
+    switch (p.M) { \
+        case 1: am_gemm_bf16_skinny<output, 1>(A, B, C, bias, p, col, lane); break; \
+        case 2: am_gemm_bf16_skinny<output, 2>(A, B, C, bias, p, col, lane); break; \
+        case 3: am_gemm_bf16_skinny<output, 3>(A, B, C, bias, p, col, lane); break; \
+        case 4: am_gemm_bf16_skinny<output, 4>(A, B, C, bias, p, col, lane); break; \
+    } \
+}
+
+AM_BF16_DECODE_KERNEL(am_gemm_bf16_decode, bfloat)
+AM_BF16_DECODE_KERNEL(am_gemm_bf16_f32_decode, float)
+
+#undef AM_BF16_DECODE_KERNEL
 
 // Compute both GLU halves in one dispatch and apply the activation before the
 // intermediate leaves registers. Bias is rounded to T as in the unfused path.
@@ -136,3 +215,7 @@ inline void am_gemm_glu(device T* input, device T* weights, device T* output,
 #include "dit.metal"
 #include "same_l.metal"
 #include "sa3_small.metal"
+#include "yue2_common.metal"
+#include "yue2_ar.metal"
+#include "yue2_flow.metal"
+#include "yue2_vae.metal"

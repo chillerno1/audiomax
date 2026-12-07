@@ -42,6 +42,13 @@ pub fn build(b: *std.Build) void {
     const test_options = b.addOptions();
     test_options.addOptionPath("metallib", metallib);
     const all_tests = b.step("test", "Run core and all model track tests");
+    const yue2 = b.createModule(.{
+        .root_source_file = b.path("src/yue2.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    yue2.addImport("kernel_abi", abi);
     const suites = .{
         .{ "test-core", "Run NPZ, fixture loader, and GPU kernel tests", "src/tests.zig" },
         .{ "test-t5gemma", "Run T5Gemma track tests", "src/t5gemma_tests.zig" },
@@ -49,11 +56,17 @@ pub fn build(b: *std.Build) void {
         .{ "test-same-l", "Run SAME-L track tests", "src/same_l_tests.zig" },
         .{ "test-sa3-small", "Run Small-Music schema, parity and lifecycle tests", "src/sa3_small_tests.zig" },
         .{ "test-integration", "Run the multi-model HTTP and job runner integration tests", "src/server_tests.zig" },
+        .{ "test-yue2-y0", "Run YuE2 shared foundation tests", "src/yue2/y0_tests.zig" },
+        .{ "test-yue2-ar", "Run YuE2 autoregressive track tests", "src/yue2/ar_tests.zig" },
+        .{ "test-yue2-flow", "Run YuE2 Sound Flow track tests", "src/yue2/flow_tests.zig" },
+        .{ "test-yue2-vae", "Run YuE2 VAE track tests", "src/yue2/vae_tests.zig" },
     };
     inline for (suites, 0..) |suite, i| {
         const test_module = rootModule(b, target, optimize, false, suite[2]);
         test_module.addImport("kernel_abi", abi);
         test_module.addOptions("test_options", test_options);
+        if (comptime std.mem.startsWith(u8, suite[0], "test-yue2-"))
+            test_module.addImport("yue2", yue2);
         if (i == 0) test_module.linkFramework("Accelerate", .{});
         const run_tests = b.addRunArtifact(b.addTest(.{
             .name = suite[0],

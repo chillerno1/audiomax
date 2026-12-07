@@ -14,6 +14,11 @@ pub fn envModelsDir() ?[]const u8 {
     return if (path.len == 0) null else path;
 }
 
+pub fn envYue2Dir() ?[]const u8 {
+    const path = std.mem.span(std.c.getenv("AUDIOMAX_YUE2_DIR") orelse return null);
+    return if (path.len == 0) null else path;
+}
+
 pub const Metrics = struct {
     map_ms: f64,
     pack_ms: f64,

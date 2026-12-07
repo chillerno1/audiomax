@@ -6,5 +6,6 @@
 #include "dit_abi.h"
 #include "same_l_abi.h"
 #include "sa3_small_abi.h"
+#include "yue2_abi.h"
 
 #endif
