@@ -53,6 +53,11 @@ pub const MetalArena = struct {
     pub fn get(self: *const MetalArena, name: []const u8) ?TensorView {
         return self.tensors.get(name);
     }
+
+    pub fn getSlice(self: *MetalArena, name: []const u8) ?metal.BufferSlice {
+        const view = self.get(name) orelse return null;
+        return .{ .buf = &self.buffer, .offset = view.offset, .byte_len = view.byte_len };
+    }
 };
 
 pub const NpzFile = struct {

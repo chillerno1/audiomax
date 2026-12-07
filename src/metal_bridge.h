@@ -22,7 +22,9 @@ size_t am_metal_buf_len(AMMetalBuf *buf);
 void am_metal_buf_free(AMMetalBuf *buf);
 
 // Contexts are single-threaded with one encoder and one async submission in flight.
+// Begin requires idle. Discard abandons recording and has no effect on a pending submission.
 bool am_metal_begin(AMMetalCtx *ctx, bool concurrent);
+void am_metal_discard(AMMetalCtx *ctx);
 void am_metal_barrier(AMMetalCtx *ctx);
 void am_metal_set_buf(AMMetalCtx *ctx, AMMetalBuf *buf, size_t offset, uint32_t slot);
 void am_metal_set_bytes(AMMetalCtx *ctx, const void *data, size_t len, uint32_t slot);

@@ -170,13 +170,31 @@ test "mmap ZIP32 and ZIP64 with multiple NPY members and a Metal arena" {
         const path = try tmp.dir.realPathFileAlloc(io, "synthetic.npz", allocator);
         defer allocator.free(path);
         {
-            var archive = try npz.NpzFile.open(allocator, path);
-            defer archive.deinit();
+            var metrics: models.Metrics = undefined;
+            const dir = std.fs.path.dirname(path).?;
+            var bundle = try models.open(allocator, io, ctx, dir, "synthetic.npz", &metrics);
+            defer bundle.deinit();
+            const archive = &bundle.archive;
+            const arena = &bundle.arena;
+            try models.validateTensors(&bundle, &.{
+                .{ .name = "model.weight", .dtype = .f16, .shape = &.{ 2, 2 } },
+                .{ .name = "model.count", .dtype = .i32, .shape = &.{} },
+            });
+            try testing.expectError(error.MissingWeight, models.validateTensors(&bundle, &.{
+                .{ .name = "model", .dtype = .f16, .shape = &.{ 2, 2 } },
+            }));
+            try testing.expectError(error.InvalidWeightDType, models.validateTensors(&bundle, &.{
+                .{ .name = "model.weight", .dtype = .f32, .shape = &.{ 2, 2 } },
+            }));
+            try testing.expectError(error.InvalidWeightRank, models.validateTensors(&bundle, &.{
+                .{ .name = "model.weight", .dtype = .f16, .shape = &.{4} },
+            }));
+            try testing.expectError(error.InvalidWeightShape, models.validateTensors(&bundle, &.{
+                .{ .name = "model.weight", .dtype = .f16, .shape = &.{ 1, 4 } },
+            }));
             try testing.expectEqual(@as(usize, 3), archive.count());
             try testing.expectEqualStrings("{}", archive.getEntry("META").?.bytes);
             try testing.expect(archive.getEntry("missing") == null);
-            var arena = try archive.loadToMetalArena(allocator, ctx);
-            defer arena.deinit();
             try testing.expectEqual(@as(usize, 2), arena.tensors.count());
             try testing.expect(arena.get("META") == null);
             for ([_][]const u8{ "model.weight", "model.count" }) |key| {
@@ -185,7 +203,8 @@ test "mmap ZIP32 and ZIP64 with multiple NPY members and a Metal arena" {
                 try testing.expectEqual(@as(usize, 0), view.offset % 64);
                 try testing.expectEqual(entry.dtype, view.dtype);
                 try testing.expectEqual(entry.shape, view.shape);
-                try testing.expectEqualSlices(u8, entry.bytes, arena.buffer.bytes()[view.offset..][0..view.byte_len]);
+                const slice = arena.getSlice(key).?;
+                try testing.expectEqualSlices(u8, entry.bytes, slice.ptr()[0..slice.byte_len]);
             }
         }
         zip.data.items[central_start + 10] = 8; // Deflate method
@@ -200,9 +219,7 @@ test "mmap ZIP32 and ZIP64 with multiple NPY members and a Metal arena" {
 }
 
 const Sample = struct {
-    key: []const u8,
-    dtype: npz.DType,
-    dims: []const usize,
+    spec: models.TensorSpec,
     first: []const u8,
     last: []const u8,
 };
@@ -213,42 +230,42 @@ test "exact key counts, sample values and packed weights from four SA3 archives"
     defer ctx.deinit();
     const samples = [_][]const Sample{
         &.{
-            .{ .key = "embed_tokens.weight", .dtype = .f16, .dims = &.{ 256000, 768 }, .first = "\x38\x39", .last = "\x80\x2d" },
-            .{ .key = "rope_inv_freq", .dtype = .f32, .dims = &.{32}, .first = "\x00\x00\x80\x3f", .last = "\x72\xd4\x0b\x39" },
-            .{ .key = "META", .dtype = .u8, .dims = &.{387}, .first = "{", .last = "}" },
-            .{ .key = "TOKENIZER_MODEL", .dtype = .u8, .dims = &.{4241003}, .first = "\x0a", .last = "\x00" },
+            .{ .spec = .{ .name = "embed_tokens.weight", .dtype = .f16, .shape = &.{ 256000, 768 } }, .first = "\x38\x39", .last = "\x80\x2d" },
+            .{ .spec = .{ .name = "rope_inv_freq", .dtype = .f32, .shape = &.{32} }, .first = "\x00\x00\x80\x3f", .last = "\x72\xd4\x0b\x39" },
+            .{ .spec = .{ .name = "META", .dtype = .u8, .shape = &.{387} }, .first = "{", .last = "}" },
+            .{ .spec = .{ .name = "TOKENIZER_MODEL", .dtype = .u8, .shape = &.{4241003} }, .first = "\x0a", .last = "\x00" },
         },
         &.{
-            .{ .key = "transformer.memory_tokens", .dtype = .f16, .dims = &.{ 64, 1536 }, .first = "\xc7\x38", .last = "\x8f\xb9" },
-            .{ .key = "transformer.layers.9.to_local_embed.seq.0.weight", .dtype = .f16, .dims = &.{ 1536, 257 }, .first = "\x16\xb9", .last = "\xc0\xa6" },
-            .{ .key = "cond.seconds_total_weight", .dtype = .f32, .dims = &.{ 768, 256 }, .first = "\xec\x25\x73\xbd", .last = "\x38\x08\x3b\xbc" },
+            .{ .spec = .{ .name = "transformer.memory_tokens", .dtype = .f16, .shape = &.{ 64, 1536 } }, .first = "\xc7\x38", .last = "\x8f\xb9" },
+            .{ .spec = .{ .name = "transformer.layers.9.to_local_embed.seq.0.weight", .dtype = .f16, .shape = &.{ 1536, 257 } }, .first = "\x16\xb9", .last = "\xc0\xa6" },
+            .{ .spec = .{ .name = "cond.seconds_total_weight", .dtype = .f32, .shape = &.{ 768, 256 } }, .first = "\xec\x25\x73\xbd", .last = "\x38\x08\x3b\xbc" },
         },
         &.{
-            .{ .key = "mapping.weight", .dtype = .f32, .dims = &.{ 512, 1536, 1 }, .first = "\x8d\xb0\xc3\x3b", .last = "\x3f\xbb\x4a\x3a" },
-            .{ .key = "project_in.weight", .dtype = .f32, .dims = &.{ 1536, 256 }, .first = "\xfd\x0c\x3b\x3c", .last = "\xc7\xab\xa8\xbc" },
+            .{ .spec = .{ .name = "mapping.weight", .dtype = .f32, .shape = &.{ 512, 1536, 1 } }, .first = "\x8d\xb0\xc3\x3b", .last = "\x3f\xbb\x4a\x3a" },
+            .{ .spec = .{ .name = "project_in.weight", .dtype = .f32, .shape = &.{ 1536, 256 } }, .first = "\xfd\x0c\x3b\x3c", .last = "\xc7\xab\xa8\xbc" },
         },
         &.{
-            .{ .key = "mapping.weight", .dtype = .f32, .dims = &.{ 1536, 512 }, .first = "\x73\xc6\xa3\x3b", .last = "\x55\x5a\x38\x3b" },
-            .{ .key = "project_out.weight", .dtype = .f32, .dims = &.{ 256, 1536 }, .first = "\xee\x61\x81\x3c", .last = "\xa9\x10\xd9\xbb" },
+            .{ .spec = .{ .name = "mapping.weight", .dtype = .f32, .shape = &.{ 1536, 512 } }, .first = "\x73\xc6\xa3\x3b", .last = "\x55\x5a\x38\x3b" },
+            .{ .spec = .{ .name = "project_out.weight", .dtype = .f32, .shape = &.{ 256, 1536 } }, .first = "\xee\x61\x81\x3c", .last = "\xa9\x10\xd9\xbb" },
         },
     };
     for (models.archives, samples) |model, checks| {
         var metrics: models.Metrics = undefined;
-        var archive, var arena = try models.open(testing.allocator, testing.io, ctx, dir, model.file, &metrics);
-        defer archive.deinit();
-        defer arena.deinit();
+        var bundle = try models.open(testing.allocator, testing.io, ctx, dir, model.file, &metrics);
+        defer bundle.deinit();
+        const archive = &bundle.archive;
+        const arena = &bundle.arena;
         try testing.expectEqual(model.keys, archive.count());
         try testing.expectEqual(model.keys - model.raw_keys, arena.tensors.count());
         for (checks) |sample| {
-            const entry = archive.getEntry(sample.key) orelse return error.MissingWeight;
-            try testing.expectEqual(sample.dtype, entry.dtype);
-            try testing.expectEqualSlices(usize, sample.dims, entry.dimensions());
+            try models.validateTensors(&bundle, &.{sample.spec});
+            const entry = archive.getEntry(sample.spec.name).?;
             try testing.expectEqualSlices(u8, sample.first, entry.bytes[0..sample.first.len]);
             try testing.expectEqualSlices(u8, sample.last, entry.bytes[entry.bytes.len - sample.last.len ..]);
             if (entry.dtype == .u8) {
-                try testing.expect(arena.get(sample.key) == null);
+                try testing.expect(arena.get(sample.spec.name) == null);
             } else {
-                const view = arena.get(sample.key) orelse return error.MissingPackedWeight;
+                const view = arena.get(sample.spec.name) orelse return error.MissingPackedWeight;
                 try testing.expectEqual(@as(usize, 0), view.offset % 64);
                 try testing.expectEqual(entry.ndim, view.ndim);
                 try testing.expectEqual(entry.dtype, view.dtype);

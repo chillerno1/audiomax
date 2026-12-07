@@ -26,7 +26,7 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&install_metallib.step);
 
     const abi = b.addTranslateC(.{
-        .root_source_file = b.path("src/kernel_abi.h"),
+        .root_source_file = b.path("src/audiomax_abi.h"),
         .target = target,
         .optimize = optimize,
     }).createModule();
@@ -38,16 +38,30 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
-    const test_module = rootModule(b, target, optimize, "src/tests.zig");
-    test_module.addImport("kernel_abi", abi);
-    test_module.linkFramework("Accelerate", .{});
     const test_options = b.addOptions();
     test_options.addOptionPath("metallib", metallib);
-    test_module.addOptions("test_options", test_options);
-    const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = test_module }));
-    run_tests.step.dependOn(&install_metallib.step);
-    run_tests.stdio = .inherit; // Stream per-shape metrics and rerun against the live GPU.
-    b.step("test", "Run NPZ and GPU tests").dependOn(&run_tests.step);
+    const all_tests = b.step("test", "Run core and all model track tests");
+    const suites = .{
+        .{ "test-core", "Run NPZ, fixture loader, and GPU kernel tests", "src/tests.zig" },
+        .{ "test-t5gemma", "Run T5Gemma track tests", "src/t5gemma_tests.zig" },
+        .{ "test-dit", "Run DiT track tests", "src/dit_tests.zig" },
+        .{ "test-same-l", "Run SAME-L track tests", "src/same_l_tests.zig" },
+    };
+    inline for (suites, 0..) |suite, i| {
+        const test_module = rootModule(b, target, optimize, suite[2]);
+        test_module.addImport("kernel_abi", abi);
+        test_module.addOptions("test_options", test_options);
+        if (i == 0) test_module.linkFramework("Accelerate", .{});
+        const run_tests = b.addRunArtifact(b.addTest(.{
+            .name = suite[0],
+            .root_module = test_module,
+        }));
+        run_tests.step.dependOn(&install_metallib.step);
+        run_tests.stdio = .inherit; // Stream diagnostics and rerun against the live GPU.
+        const step = b.step(suite[0], suite[1]);
+        step.dependOn(&run_tests.step);
+        all_tests.dependOn(step);
+    }
 }
 
 fn rootModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, path: []const u8) *std.Build.Module {

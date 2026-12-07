@@ -19,7 +19,35 @@ pub const Metrics = struct {
     pack_ms: f64,
 };
 
-pub fn open(allocator: std.mem.Allocator, io: std.Io, ctx: metal.MetalCtx, dir: []const u8, file: []const u8, metrics: *Metrics) !struct { npz.NpzFile, npz.MetalArena } {
+/// Owns both storage layers. The arena's names borrow the archive mapping.
+pub const WeightBundle = struct {
+    archive: npz.NpzFile,
+    arena: npz.MetalArena,
+
+    pub fn deinit(self: *WeightBundle) void {
+        self.arena.deinit();
+        self.archive.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const TensorSpec = struct {
+    name: []const u8,
+    dtype: npz.DType,
+    shape: []const usize,
+};
+
+/// A schema can cover one stage's tensors in an archive shared by several stages.
+pub fn validateTensors(bundle: *const WeightBundle, specs: []const TensorSpec) !void {
+    for (specs) |spec| {
+        const entry = bundle.archive.getEntry(spec.name) orelse return error.MissingWeight;
+        if (entry.dtype != spec.dtype) return error.InvalidWeightDType;
+        if (entry.ndim != spec.shape.len) return error.InvalidWeightRank;
+        if (!std.mem.eql(usize, entry.dimensions(), spec.shape)) return error.InvalidWeightShape;
+    }
+}
+
+pub fn open(allocator: std.mem.Allocator, io: std.Io, ctx: metal.MetalCtx, dir: []const u8, file: []const u8, metrics: *Metrics) !WeightBundle {
     const path = try std.fs.path.join(allocator, &.{ dir, file });
     defer allocator.free(path);
     const start = std.Io.Clock.Timestamp.now(io, .awake);
@@ -32,5 +60,5 @@ pub fn open(allocator: std.mem.Allocator, io: std.Io, ctx: metal.MetalCtx, dir: 
         .map_ms = @as(f64, @floatFromInt(start.durationTo(mapped).raw.toNanoseconds())) / 1e6,
         .pack_ms = @as(f64, @floatFromInt(mapped.durationTo(finished).raw.toNanoseconds())) / 1e6,
     };
-    return .{ archive, arena };
+    return .{ .archive = archive, .arena = arena };
 }

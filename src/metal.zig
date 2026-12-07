@@ -14,7 +14,11 @@ pub const MetalBuf = struct {
 
     pub fn bytes(self: MetalBuf) []align(64) u8 {
         const ptr: [*]align(64) u8 = @ptrCast(@alignCast(am_metal_buf_ptr(self.handle)));
-        return ptr[0..am_metal_buf_len(self.handle)];
+        return ptr[0..self.len()];
+    }
+
+    pub fn len(self: MetalBuf) usize {
+        return am_metal_buf_len(self.handle);
     }
 
     pub fn asSlice(self: MetalBuf, comptime T: type) []T {
@@ -22,6 +26,41 @@ pub const MetalBuf = struct {
     }
 };
 
+/// Borrows the buffer owner, which must stay at a stable address and live
+/// through GPU completion. Offsets and lengths are measured in bytes.
+pub const BufferSlice = struct {
+    buf: *MetalBuf,
+    offset: usize = 0,
+    byte_len: usize,
+
+    pub fn whole(buf: *MetalBuf) BufferSlice {
+        return .{ .buf = buf, .byte_len = buf.len() };
+    }
+
+    pub fn subslice(self: BufferSlice, offset: usize, byte_len: usize) error{BufferSliceOutOfBounds}!BufferSlice {
+        if (!self.inBounds() or offset > self.byte_len or byte_len > self.byte_len - offset)
+            return error.BufferSliceOutOfBounds;
+        return .{ .buf = self.buf, .offset = self.offset + offset, .byte_len = byte_len };
+    }
+
+    pub fn inBounds(self: BufferSlice) bool {
+        const size = self.buf.len();
+        return self.offset <= size and self.byte_len <= size - self.offset;
+    }
+
+    pub fn ptr(self: BufferSlice) [*]u8 {
+        return self.buf.bytes()[self.offset..][0..self.byte_len].ptr;
+    }
+
+    pub fn setOn(self: BufferSlice, ctx: MetalCtx, index: u32) void {
+        ctx.setBuf(self.buf, self.offset, index);
+    }
+};
+
+/// Model stages only encode into the caller-owned active command buffer. The
+/// runner or test harness calls begin, commits and waits, and should install
+/// errdefer ctx.discard() after begin to recover from encoding errors.
+/// Insert a barrier between dependent dispatches in concurrent mode.
 pub const MetalCtx = struct {
     handle: *ContextHandle,
 
@@ -61,11 +100,16 @@ pub const MetalCtx = struct {
         if (!am_metal_begin(self.handle, concurrent)) return error.MetalBeginFailed;
     }
 
+    /// Abandon recording without submitting. Safe after a failed encode or commit.
+    pub fn discard(self: MetalCtx) void {
+        am_metal_discard(self.handle);
+    }
+
     pub fn barrier(self: MetalCtx) void {
         am_metal_barrier(self.handle);
     }
 
-    pub fn setBuf(self: MetalCtx, buf: ?MetalBuf, offset: usize, slot: u32) void {
+    pub fn setBuf(self: MetalCtx, buf: ?*MetalBuf, offset: usize, slot: u32) void {
         am_metal_set_buf(self.handle, if (buf) |b| b.handle else null, offset, slot);
     }
 
@@ -104,6 +148,7 @@ extern "c" fn am_metal_buf_ptr(*BufferHandle) *anyopaque;
 extern "c" fn am_metal_buf_len(*BufferHandle) usize;
 extern "c" fn am_metal_buf_free(*BufferHandle) void;
 extern "c" fn am_metal_begin(*ContextHandle, bool) bool;
+extern "c" fn am_metal_discard(*ContextHandle) void;
 extern "c" fn am_metal_barrier(*ContextHandle) void;
 extern "c" fn am_metal_set_buf(*ContextHandle, ?*BufferHandle, usize, u32) void;
 extern "c" fn am_metal_set_bytes(*ContextHandle, *const anyopaque, usize, u32) void;

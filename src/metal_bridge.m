@@ -5,6 +5,8 @@
 
 #include "metal_bridge.h"
 
+typedef enum { IDLE, RECORDING, PENDING } AMCommandState;
+
 @interface AMContext : NSObject {
 @public
     id<MTLDevice> device;
@@ -14,7 +16,7 @@
     NSMutableDictionary<NSString *, NSNumber *> *kernelIds;
     id<MTLCommandBuffer> command;
     id<MTLComputeCommandEncoder> encoder;
-    id<MTLCommandBuffer> pending;
+    AMCommandState state;
     bool concurrent;
     int lastKernel;
     char deviceName[256];
@@ -57,7 +59,7 @@ void am_metal_free(AMMetalCtx *handle) {
     @autoreleasepool {
         AMContext *ctx = (__bridge_transfer AMContext *)handle;
         [ctx->encoder endEncoding];
-        [ctx->pending waitUntilCompleted];
+        if (ctx->state == PENDING) [ctx->command waitUntilCompleted];
     }
 }
 
@@ -122,7 +124,7 @@ void am_metal_buf_free(AMMetalBuf *buf) {
 bool am_metal_begin(AMMetalCtx *handle, bool concurrent) {
     @autoreleasepool {
         AMContext *ctx = context(handle);
-        if (ctx->command) return false;
+        if (ctx->state != IDLE) return false;
         id<MTLCommandBuffer> command = [ctx->queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = concurrent
             ? [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
@@ -132,13 +134,25 @@ bool am_metal_begin(AMMetalCtx *handle, bool concurrent) {
         ctx->encoder = encoder;
         ctx->concurrent = concurrent;
         ctx->lastKernel = -1;
+        ctx->state = RECORDING;
         return true;
+    }
+}
+
+void am_metal_discard(AMMetalCtx *handle) {
+    @autoreleasepool {
+        AMContext *ctx = context(handle);
+        if (ctx->state != RECORDING) return;
+        [ctx->encoder endEncoding];
+        ctx->encoder = nil;
+        ctx->command = nil;
+        ctx->state = IDLE;
     }
 }
 
 void am_metal_barrier(AMMetalCtx *handle) {
     AMContext *ctx = context(handle);
-    if (ctx->concurrent) [ctx->encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (ctx->state == RECORDING && ctx->concurrent) [ctx->encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 void am_metal_set_buf(AMMetalCtx *handle, AMMetalBuf *buf, size_t offset, uint32_t slot) {
@@ -152,7 +166,7 @@ void am_metal_set_bytes(AMMetalCtx *handle, const void *data, size_t len, uint32
 void am_metal_dispatch_threadgroups(AMMetalCtx *handle, int kernel,
     uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tx, uint32_t ty, uint32_t tz) {
     AMContext *ctx = context(handle);
-    if (!gx || !gy || !gz) return;
+    if (ctx->state != RECORDING || !gx || !gy || !gz) return;
     if (ctx->lastKernel != kernel) {
         [ctx->encoder setComputePipelineState:ctx->pipelines[(NSUInteger)kernel]];
         ctx->lastKernel = kernel;
@@ -161,13 +175,13 @@ void am_metal_dispatch_threadgroups(AMMetalCtx *handle, int kernel,
                 threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
 }
 
-static id<MTLCommandBuffer> submit(AMContext *ctx) {
+static bool submit(AMContext *ctx) {
+    if (ctx->state != RECORDING) return false;
     [ctx->encoder endEncoding];
     ctx->encoder = nil;
-    id<MTLCommandBuffer> command = ctx->command;
-    ctx->command = nil;
-    [command commit];
-    return command;
+    [ctx->command commit];
+    ctx->state = PENDING;
+    return true;
 }
 
 static double complete(id<MTLCommandBuffer> command) {
@@ -180,26 +194,30 @@ static double complete(id<MTLCommandBuffer> command) {
     return (command.GPUEndTime - command.GPUStartTime) * 1000.0;
 }
 
+static double wait_pending(AMContext *ctx) {
+    if (ctx->state != PENDING) return -1.0;
+    double ms = complete(ctx->command);
+    ctx->command = nil;
+    ctx->state = IDLE;
+    return ms;
+}
+
 double am_metal_commit_wait(AMMetalCtx *handle) {
     @autoreleasepool {
-        return complete(submit(context(handle)));
+        AMContext *ctx = context(handle);
+        if (!submit(ctx)) return -1.0;
+        return wait_pending(ctx);
     }
 }
 
 bool am_metal_commit_async(AMMetalCtx *handle) {
     @autoreleasepool {
-        AMContext *ctx = context(handle);
-        if (ctx->pending || !ctx->command) return false;
-        ctx->pending = submit(ctx);
-        return true;
+        return submit(context(handle));
     }
 }
 
 double am_metal_wait_async(AMMetalCtx *handle) {
     @autoreleasepool {
-        AMContext *ctx = context(handle);
-        double ms = complete(ctx->pending);
-        ctx->pending = nil;
-        return ms;
+        return wait_pending(context(handle));
     }
 }

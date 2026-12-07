@@ -29,16 +29,17 @@ pub fn main(init: std.process.Init) !void {
     try out.print("{s} · Metal 4 · recommended working set {d:.2} GiB\n", .{
         ctx.deviceName(), @as(f64, @floatFromInt(ctx.workingSetSize())) / (1 << 30),
     });
-    const fp16 = try gemm.benchmark(f16, ctx, "am_gemm_f16_nax", .{ .M = 257, .K = 1536, .N = 7680, .flags = 0 });
-    const fp32 = try gemm.benchmark(f32, ctx, "am_gemm_f32", .{ .M = 918, .K = 1536, .N = 1536, .flags = 0 });
+    const fp16 = try gemm.benchmark(.am_gemm_f16_nax, ctx, .{ .M = 257, .K = 1536, .N = 7680, .flags = 0 });
+    const fp32 = try gemm.benchmark(.am_gemm_f32, ctx, .{ .M = 918, .K = 1536, .N = 1536, .flags = 0 });
     try out.print("FP16 NAX 257×7680×1536: {d:.2} TFLOPS\nFP32 918×1536×1536: {d:.2} TFLOPS\n", .{ fp16, fp32 });
 
     const dir = if (args.len == 4) args[3] else models.envModelsDir() orelse return;
     for (models.archives) |model| {
         var metrics: models.Metrics = undefined;
-        var archive, var arena = try models.open(init.gpa, io, ctx, dir, model.file, &metrics);
-        defer archive.deinit();
-        defer arena.deinit();
+        var bundle = try models.open(init.gpa, io, ctx, dir, model.file, &metrics);
+        defer bundle.deinit();
+        const archive = &bundle.archive;
+        const arena = &bundle.arena;
         if (archive.count() != model.keys or arena.tensors.count() != model.keys - model.raw_keys) {
             std.debug.print("{s}: unexpected archive or arena key count\n", .{model.file});
             return error.InvalidModelArchive;
