@@ -3,6 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip debug symbols and local paths") orelse (optimize != .debug);
 
     const metal = b.addSystemCommand(&.{
         "xcrun",                     "--sdk", "macosx", "metal", "-O3", "-std=metal4.0",
@@ -30,7 +31,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     }).createModule();
-    const exe_module = rootModule(b, target, optimize, "src/main.zig");
+    const exe_module = rootModule(b, target, optimize, strip, "src/main.zig");
     exe_module.addImport("kernel_abi", abi);
     const exe = b.addExecutable(.{
         .name = "audiomax",
@@ -49,7 +50,7 @@ pub fn build(b: *std.Build) void {
         .{ "test-integration", "Run the multi-model HTTP and job runner integration tests", "src/server_tests.zig" },
     };
     inline for (suites, 0..) |suite, i| {
-        const test_module = rootModule(b, target, optimize, suite[2]);
+        const test_module = rootModule(b, target, optimize, false, suite[2]);
         test_module.addImport("kernel_abi", abi);
         test_module.addOptions("test_options", test_options);
         if (i == 0) test_module.linkFramework("Accelerate", .{});
@@ -65,11 +66,12 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-fn rootModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, path: []const u8) *std.Build.Module {
+fn rootModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, path: []const u8) *std.Build.Module {
     const module = b.createModule(.{
         .root_source_file = b.path(path),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
     });
     module.addIncludePath(b.path("src"));

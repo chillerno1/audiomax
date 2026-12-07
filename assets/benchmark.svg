@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" width="920" height="560" role="img" aria-label="audiomax v0.1.0 vs Official MLX 0.32.5 Apple M5 Ultra Benchmark">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#090c10"/>
+    </linearGradient>
+    <linearGradient id="tealBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>
+    <linearGradient id="blueBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="purpleBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="920" height="560" rx="14" fill="url(#bgGrad)" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="38" fill="#f0f6fc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="19" font-weight="700">audiomax v0.1.0 (Zig + Metal 4.0 NAX) — Apple M5 Ultra Benchmark</text>
+  <text x="28" y="58" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">Stable Audio 3 Medium (1.4B DiT FP16 + SAME-L + T5Gemma) · 8 Steps · CFG=1 · 5-Run Warm Medians</text>
+
+  <!-- 4 KPI Cards -->
+  <g transform="translate(28, 76)">
+    <rect width="204" height="82" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="16" y="24" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">120s STEREO AUDIO</text>
+    <text x="16" y="52" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">1,153 ms</text>
+    <text x="16" y="70" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">104.0× RT · 1.28× MLX</text>
+  </g>
+  <g transform="translate(248, 76)">
+    <rect width="204" height="82" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="16" y="24" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">30s STEREO AUDIO</text>
+    <text x="16" y="52" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">369.8 ms</text>
+    <text x="16" y="70" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">81.1× RT · 1.48× MLX</text>
+  </g>
+  <g transform="translate(468, 76)">
+    <rect width="204" height="82" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="16" y="24" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">5s STEREO AUDIO</text>
+    <text x="16" y="52" fill="#60a5fa" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">140.1 ms</text>
+    <text x="16" y="70" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">35.7× RT · 2.11× MLX</text>
+  </g>
+  <g transform="translate(688, 76)">
+    <rect width="204" height="82" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="16" y="24" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">E2E WAV PARITY</text>
+    <text x="16" y="52" fill="#a78bfa" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">0.99980</text>
+    <text x="16" y="70" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">cosine · SAME-L 1.00000</text>
+  </g>
+
+  <!-- Main Comparison Panel -->
+  <rect x="28" y="176" width="864" height="356" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="48" y="204" fill="#f0f6fc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14" font-weight="600">Warm Wall-Clock Latency (ms — lower is faster)</text>
+
+  <!-- Legend -->
+  <g transform="translate(458, 192)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#8b949e">
+    <rect x="0" y="0" width="10" height="10" rx="2" fill="url(#tealBar)"/>
+    <text x="15" y="9">audiomax fast</text>
+    <rect x="122" y="0" width="10" height="10" rx="2" fill="url(#blueBar)"/>
+    <text x="137" y="9">audiomax fp32</text>
+    <rect x="246" y="0" width="10" height="10" rx="2" fill="url(#purpleBar)"/>
+    <text x="261" y="9">Official MLX 0.32.5</text>
+  </g>
+
+  <!-- Group 1: 5s T2A (max=310, width=590) -->
+  <g transform="translate(48, 224)">
+    <text x="0" y="12" fill="#f0f6fc" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="12" font-weight="600">5s Text-to-Audio</text>
+    <text x="824" y="12" text-anchor="end" fill="#2dd4bf" font-family="ui-monospace, Menlo, monospace" font-size="11">2.11× faster than MLX</text>
+
+    <text x="0" y="31" fill="#8b949e" font-family="ui-monospace, Menlo, monospace" font-size="11">audiomax fast</text>
+    <rect x="128" y="20" width="590" height="14" rx="3" fill="#21262d"/>
+    <rect x="128" y="20" width="267" height="14" rx="3" fill="url(#tealBar)"/>
+    <text x="824" y="31" text-anchor="end" fill="#f0f6fc" font-family="ui-monospace, Menlo, monospace" font-size="11">140.1 ms</text>
+
+    <text x="0" y="49" fill="#8b949e" font-family="ui-monospace, Menlo, monospace" font-size="11">audiomax fp32</text>
+    <rect x="128" y="38" width="590" height="14" rx="3" fill="#21262d"/>
+    <rect x="128" y="38" width="298" height="14" rx="3" fill="url(#blueBar)"/>
+    <text x="824" y="49" text-anchor="end" fill="#f0f6fc" font-family="ui-monospace, Menlo, monospace" font-size="11">156.7 ms</text>
+
+    <text x="0" y="67" fill="#8b949e" font-family="ui-monospace, Menlo, monospace" font-size="11">MLX warm</text>
+    <rect x="128" y="56" width="590" height="14" rx="3" fill="#21262d"/>
+    <rect x="128" y="56" width="563" height="14" rx="3" fill="url(#purpleBar)"/>
+    <text x="824" y="67" text-anchor="end" fill="#c9d1d9" font-family="ui-monospace, Menlo, monospace" font-size="11">295.9 ms</text>
+  </g>
+
+  <!-- Group 2: 30s T2A (max=580, width=590) -->
+  <g transform="translate(48, 302)">
+    <text x="0" y="12" fill="#f0f6fc" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="12" font-weight="600">30s Text-to-Audio</text>
+    <text x="824" y="12" text-anchor="end" fill="#2dd4bf" font-family="ui-monospace, Menlo, monospace" font-size="11">1.48× faster than MLX (356.8 ms repeat)</text>
+
+    <text x="0" y="31" fill="#8b949e" font-family="ui-monospace, Menlo, monospace" font-size="11">audiomax fast</text>
+    <rect x="128" y="20" width="590" height="14" rx="3" fill="#21262d"/>
+    <rect x="128" y="20" width="376" height="14" rx="3" fill="url(#tealBar)"/>
+    <text x="824" y="31" text-anchor="end" fill="#f0f6fc" font-family="ui-monospace, Menlo, monospace" font-size="11">369.8 ms</text>
+
+    <text x="0" y="49" fill="#8b949e" font-family="ui-monospace, Menlo, monospace" font-size="11">audiomax fp32</text>
+    <rect x="128" y="38" width="590" height="14" rx="3" fill="#21262d"/>
+    <rect x="128" y="38" width="503" height="14" rx="3" fill="url(#blueBar)"/>
+    <text x="824" y="49" text-anchor="end" fill="#f0f6fc" font-family="ui-monospace, Menlo, monospace" font-size="11">494.7 ms</text>
+
+    <text x="0" y="67" fill="#8b949e" font-family="ui-monospace, Menlo, monospace" font-size="11">MLX warm</text>
+    <rect x="128" y="56" width="590" height="14" rx="3" fill="#21262d"/>
+    <rect x="128" y="56" width="556" height="14" rx="3" fill="url(#purpleBar)"/>
+    <text x="824" y="67" text-anchor="end" fill="#c9d1d9" font-family="ui-monospace, Menlo, monospace" font-size="11">547.0 ms</text>
+  </g>
+
+  <!-- Group 3: 120s T2A (max=1700, width=590) -->
+  <g transform="translate(48, 380)">
+    <text x="0" y="12" fill="#f0f6fc" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="12" font-weight="600">120s Text-to-Audio</text>
+    <text x="824" y="12" text-anchor="end" fill="#2dd4bf" font-family="ui-monospace, Menlo, monospace" font-size="11">1.28× faster than MLX · 104.0× realtime</text>
+
+    <text x="0" y="31" fill="#8b949e" font-family="ui-monospace, Menlo, monospace" font-size="11">audiomax fast</text>
+    <rect x="128" y="20" width="590" height="14" rx="3" fill="#21262d"/>
+    <rect x="128" y="20" width="400" height="14" rx="3" fill="url(#tealBar)"/>
+    <text x="824" y="31" text-anchor="end" fill="#f0f6fc" font-family="ui-monospace, Menlo, monospace" font-size="11">1,153.3 ms</text>
+
+    <text x="0" y="49" fill="#8b949e" font-family="ui-monospace, Menlo, monospace" font-size="11">audiomax fp32</text>
+    <rect x="128" y="38" width="590" height="14" rx="3" fill="#21262d"/>
+    <rect x="128" y="38" width="557" height="14" rx="3" fill="url(#blueBar)"/>
+    <text x="824" y="49" text-anchor="end" fill="#f0f6fc" font-family="ui-monospace, Menlo, monospace" font-size="11">1,606.0 ms</text>
+
+    <text x="0" y="67" fill="#8b949e" font-family="ui-monospace, Menlo, monospace" font-size="11">MLX warm</text>
+    <rect x="128" y="56" width="590" height="14" rx="3" fill="#21262d"/>
+    <rect x="128" y="56" width="511" height="14" rx="3" fill="url(#purpleBar)"/>
+    <text x="824" y="67" text-anchor="end" fill="#c9d1d9" font-family="ui-monospace, Menlo, monospace" font-size="11">1,473.1 ms</text>
+  </g>
+
+  <!-- Group 4: 15s A2A (max=510, width=590) -->
+  <g transform="translate(48, 458)">
+    <text x="0" y="12" fill="#f0f6fc" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="12" font-weight="600">15s Audio-to-Audio</text>
+    <text x="824" y="12" text-anchor="end" fill="#2dd4bf" font-family="ui-monospace, Menlo, monospace" font-size="11">1.49× faster than MLX</text>
+
+    <text x="0" y="31" fill="#8b949e" font-family="ui-monospace, Menlo, monospace" font-size="11">audiomax fast</text>
+    <rect x="128" y="20" width="590" height="14" rx="3" fill="#21262d"/>
+    <rect x="128" y="20" width="370" height="14" rx="3" fill="url(#tealBar)"/>
+    <text x="824" y="31" text-anchor="end" fill="#f0f6fc" font-family="ui-monospace, Menlo, monospace" font-size="11">320.2 ms</text>
+
+    <text x="0" y="49" fill="#8b949e" font-family="ui-monospace, Menlo, monospace" font-size="11">audiomax fp32</text>
+    <rect x="128" y="38" width="590" height="14" rx="3" fill="#21262d"/>
+    <rect x="128" y="38" width="531" height="14" rx="3" fill="url(#blueBar)"/>
+    <text x="824" y="49" text-anchor="end" fill="#f0f6fc" font-family="ui-monospace, Menlo, monospace" font-size="11">459.1 ms</text>
+
+    <text x="0" y="67" fill="#8b949e" font-family="ui-monospace, Menlo, monospace" font-size="11">MLX warm</text>
+    <rect x="128" y="56" width="590" height="14" rx="3" fill="#21262d"/>
+    <rect x="128" y="56" width="551" height="14" rx="3" fill="url(#purpleBar)"/>
+    <text x="824" y="67" text-anchor="end" fill="#c9d1d9" font-family="ui-monospace, Menlo, monospace" font-size="11">476.3 ms</text>
+  </g>
+</svg>
