@@ -1,0 +1,7 @@
+.{
+    .name = .audiomax,
+    .version = "0.1.0",
+    .fingerprint = 0xc106c47e3497df2f,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "shaders", "scripts", "LICENSE", "PLAN.md" },
+}
