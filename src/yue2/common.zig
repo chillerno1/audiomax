@@ -317,7 +317,7 @@ pub const Latents = struct {
 
 // Resolve Darwin libm past the executable, where Zig can provide compiler-rt
 // implementations of the same symbols with different rounding.
-fn systemMath(comptime F: type, symbol: [:0]const u8) !*const F {
+pub fn systemMath(comptime F: type, symbol: [:0]const u8) !*const F {
     const rtld_next: *anyopaque = @ptrFromInt(std.math.maxInt(usize));
     return @ptrCast(@alignCast(std.c.dlsym(rtld_next, symbol) orelse return error.SystemMathUnavailable));
 }
@@ -330,7 +330,7 @@ const SinCos = extern struct { sin: f32, cos: f32 };
 extern "c" fn __sincosf_stret(f32) SinCos;
 
 pub const Philox4x32 = struct {
-    pub const Candidate = struct { id: u32, score: f32 };
+    pub const Candidate = extern struct { id: u32, score: f32 };
 
     pub fn words(seed: u64, step: u64, token_id: u32) [4]u32 {
         var key: [2]u32 = .{ @truncate(seed), @truncate(seed >> 32) };

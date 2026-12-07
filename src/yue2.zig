@@ -5,3 +5,6 @@ pub const qwen_bpe = @import("qwen_bpe.zig");
 pub const gemm = @import("gemm.zig");
 pub const metal = @import("metal.zig");
 pub const envYue2Dir = @import("model_weights.zig").envYue2Dir;
+pub const ar = @import("yue2/ar.zig");
+pub const sampler = @import("yue2/sampler.zig");
+pub const score_guard = @import("yue2/score_guard.zig");

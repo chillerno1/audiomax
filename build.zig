@@ -49,6 +49,11 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     yue2.addImport("kernel_abi", abi);
+    yue2.link_libcpp = true;
+    yue2.addCSourceFile(.{
+        .file = b.path("src/yue2/sampling_order.cpp"),
+        .flags = &.{ "-O3", "-std=c++17" },
+    });
     const suites = .{
         .{ "test-core", "Run NPZ, fixture loader, and GPU kernel tests", "src/tests.zig" },
         .{ "test-t5gemma", "Run T5Gemma track tests", "src/t5gemma_tests.zig" },
