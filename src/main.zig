@@ -13,7 +13,7 @@ const Command = enum { info, generate, verify, bench, serve };
 const help =
     \\Usage: audiomax <info|generate|verify|bench|serve> [options]
     \\  info       [--models-dir DIR]
-    \\  generate   --models-dir DIR --prompt TEXT -o OUT.wav
+    \\  generate   --models-dir DIR --prompt TEXT -o OUT.wav [--model MODEL_ID]
     \\             [--negative-prompt TEXT] [--seconds 30] [--steps 8]
     \\             [--cfg 1.0] [--apg 1.0] [--seed N] [--sigma-max 1.0]
     \\             [--init-audio IN.wav --init-noise-level 0.65]
@@ -28,6 +28,7 @@ const help =
 const Flag = enum {
     @"models-dir",
     prompt,
+    model,
     @"negative-prompt",
     seconds,
     steps,
@@ -142,7 +143,8 @@ fn execute(init: std.process.Init) !void {
         const address = try std.Io.net.IpAddress.parse(params.get(.host) orelse "127.0.0.1", (try params.int(u16, .port)) orelse 8082);
         return server.serve(&runner, address);
     }
-    const backend = registry.storage[0].backend;
+    const model = params.get(.model) orelse api.default_model;
+    const backend = registry.storage[registry.find(model) orelse return error.UnknownModel].backend;
     const metal = try MetalCtx.init(path);
     defer metal.deinit();
     if (command == .info) {
@@ -178,6 +180,7 @@ fn generate(ctx: api.Context, backend: api.AudioBackend, args: Args, out: *std.I
     const inpaint_audio = if (args.get(.@"inpaint-audio")) |p| try cwd.readFileAlloc(ctx.io, p, ctx.allocator, limit) else null;
     defer if (inpaint_audio) |data| ctx.allocator.free(data);
     const request: api.Request = .{
+        .model = backend.describe().id,
         .prompt = prompt,
         .seed = try args.int(u64, .seed),
         .options = .{

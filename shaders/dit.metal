@@ -1,4 +1,5 @@
 #include "dit_abi.h"
+#include "sa3_small_abi.h"
 
 namespace am_dit {
 constant constexpr uint E = AM_DIT_EMBED_DIM;
@@ -31,11 +32,20 @@ struct AMDitSilu {
     half operator()(half value) const { return am_dit::silu(value); }
 };
 
-kernel void am_dit_glu_proj(device half* in [[buffer(0)]], device half* weights [[buffer(1)]],
-    device half* out [[buffer(2)]], const device half* bias [[buffer(3)]],
-    constant uint& rows [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]]) {
-    am_gemm_glu<half, am_dit::E, am_dit::F, 64, false>(in, weights, out, bias, rows, group, simd, AMDitSilu{});
+template <uint E, uint F>
+inline void am_dit_glu_proj_impl(device half* in, device half* weights,
+    device half* out, const device half* bias,
+    constant uint& rows, uint2 group,
+    uint simd) {
+    am_gemm_glu<half, E, F, 64, false>(in, weights, out, bias, rows, group, simd, AMDitSilu{});
+}
+
+#define AM_DIT_GLU_PROJ(name, E, F) \
+kernel void name(device half* in [[buffer(0)]], device half* weights [[buffer(1)]], \
+    device half* out [[buffer(2)]], const device half* bias [[buffer(3)]], \
+    constant uint& rows [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]], \
+    uint simd [[simdgroup_index_in_threadgroup]]) { \
+    am_dit_glu_proj_impl<E, F>(in, weights, out, bias, rows, group, simd); \
 }
 
 kernel void am_dit_global(const device half* time [[buffer(0)]], const device half* pre [[buffer(1)]],
@@ -44,7 +54,7 @@ kernel void am_dit_global(const device half* time [[buffer(0)]], const device ha
 }
 
 // Modulation chunks are [scale, shift, gate] for self-attention and for FF.
-template <bool GatedResidual, bool Local>
+template <uint E, bool GatedResidual, bool Local>
 inline void am_dit_normalize(device half* x, const device half* weight, const device half* global,
     const device half* layer, device half* out, constant AMDitRows& p, const device half* proj,
     const device half* local, uint row, uint tid, uint lane, uint simd, threadgroup float* partial,
@@ -108,25 +118,26 @@ inline void am_dit_normalize(device half* x, const device half* weight, const de
     }
 }
 
-#define AM_DIT_NORM(name, residual, local_add) \
+#define AM_DIT_NORM(name, E, residual, local_add) \
 kernel void name(device half* x [[buffer(0)]], const device half* weight [[buffer(1)]], \
     const device half* global [[buffer(2)]], const device half* layer [[buffer(3)]], \
     device half* out [[buffer(4)]], constant AMDitRows& p [[buffer(5)]], \
     const device half* proj [[buffer(6)]], const device half* local [[buffer(7)]], \
     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
     uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) { \
-    threadgroup float partial[am_dit::E / 4 / 32], inverse; \
-    am_dit_normalize<residual, local_add>(x, weight, global, layer, out, p, proj, local, row, tid, lane, simd, partial, inverse); \
+    threadgroup float partial[E / 4 / 32], inverse; \
+    am_dit_normalize<E, residual, local_add>(x, weight, global, layer, out, p, proj, local, row, tid, lane, simd, partial, inverse); \
 }
 
-AM_DIT_NORM(am_dit_norm, false, false)
-AM_DIT_NORM(am_dit_norm_residual, true, false)
-AM_DIT_NORM(am_dit_norm_local, false, true)
-#undef AM_DIT_NORM
+AM_DIT_NORM(am_dit_norm, am_dit::E, false, false)
+AM_DIT_NORM(am_dit_norm_residual, am_dit::E, true, false)
+AM_DIT_NORM(am_dit_norm_local, am_dit::E, false, true)
 
-kernel void am_dit_residual(device half* x [[buffer(0)]], const device half* h [[buffer(1)]],
-    const device half* global [[buffer(2)]], const device half* layer [[buffer(3)]],
-    constant AMDitRows& p [[buffer(4)]], uint2 pos [[thread_position_in_grid]]) {
+
+template <uint E>
+inline void am_dit_residual_impl(device half* x, const device half* h,
+    const device half* global, const device half* layer,
+    constant AMDitRows& p, uint2 pos) {
     #pragma clang fp contract(off)
     using namespace am_dit;
     const uint i = pos.y * E + pos.x;
@@ -137,6 +148,13 @@ kernel void am_dit_residual(device half* x [[buffer(0)]], const device half* h [
         v *= sigmoid(half(1) - g);
     }
     x[i] += v;
+}
+
+#define AM_DIT_RESIDUAL(name, E) \
+kernel void name(device half* x [[buffer(0)]], const device half* h [[buffer(1)]], \
+    const device half* global [[buffer(2)]], const device half* layer [[buffer(3)]], \
+    constant AMDitRows& p [[buffer(4)]], uint2 pos [[thread_position_in_grid]]) { \
+    am_dit_residual_impl<E>(x, h, global, layer, p, pos); \
 }
 
 kernel void am_dit_transpose(const device half* in [[buffer(0)]], device half* out [[buffer(1)]],
@@ -155,35 +173,51 @@ kernel void am_dit_conv_residual(const device half* in [[buffer(0)]], device hal
     out[i] += in[i];
 }
 
-kernel void am_dit_prepend(const device half* in [[buffer(0)]], const device half* memory [[buffer(1)]],
-    device half* out [[buffer(2)]], constant AMDitRows& p [[buffer(3)]],
-    uint2 pos [[thread_position_in_grid]]) {
+template <uint E>
+inline void am_dit_prepend_impl(const device half* in, const device half* memory,
+    device half* out, constant AMDitRows& p,
+    uint2 pos) {
     using namespace am_dit;
     const uint row = pos.y % (p.latent + M);
     out[pos.y * E + pos.x] = row < M ? memory[row * E + pos.x] : in[(pos.y - (pos.y / (p.latent + M) + 1) * M) * E + pos.x];
 }
 
-kernel void am_dit_strip(const device half* in [[buffer(0)]], device half* out [[buffer(1)]],
-    constant AMDitRows& p [[buffer(2)]], uint2 pos [[thread_position_in_grid]]) {
+#define AM_DIT_PREPEND(name, E) \
+kernel void name(const device half* in [[buffer(0)]], const device half* memory [[buffer(1)]], \
+    device half* out [[buffer(2)]], constant AMDitRows& p [[buffer(3)]], \
+    uint2 pos [[thread_position_in_grid]]) { \
+    am_dit_prepend_impl<E>(in, memory, out, p, pos); \
+}
+
+template <uint E>
+inline void am_dit_strip_impl(const device half* in, device half* out,
+    constant AMDitRows& p, uint2 pos) {
     using namespace am_dit;
     const uint row = pos.y + (pos.y / p.latent + 1) * M;
     out[pos.y * E + pos.x] = in[row * E + pos.x];
 }
 
+#define AM_DIT_STRIP(name, E) \
+kernel void name(const device half* in [[buffer(0)]], device half* out [[buffer(1)]], \
+    constant AMDitRows& p [[buffer(2)]], uint2 pos [[thread_position_in_grid]]) { \
+    am_dit_strip_impl<E>(in, out, p, pos); \
+}
+
 // Deinterleave into [branch, B, H, T, D]; normalize Q/K and rotate self Q/K.
-kernel void am_dit_pack(const device half* in [[buffer(0)]], const device half* qnorm [[buffer(1)]],
-    const device half* knorm [[buffer(2)]], device half* out [[buffer(3)]],
-    constant AMDitPack& p [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint3 grid [[threadgroups_per_grid]]) {
+template <uint E, uint H, bool Differential>
+inline void am_dit_pack_impl(const device half* in, const device half* qnorm,
+    const device half* knorm, device half* out,
+    constant AMDitPack& p, uint3 group,
+    uint lane, uint simd,
+    uint3 grid) {
     using namespace am_dit;
     const uint bh = group.x * AM_DIT_PACK_HEADS_PER_GROUP + simd;
     const uint head = bh % H, batch = bh / H;
     const uint row = group.y, branch = group.z;
-    const uint chunks = p.mode == 0 ? 5 : (p.mode == 1 ? 2 : 3);
+    const uint chunks = p.mode == 0 ? (Differential ? 5 : 3) : (p.mode == 1 ? (Differential ? 2 : 1) : (Differential ? 3 : 2));
     const uint base = ((batch * p.length + row) * chunks + branch) * E + head * D;
     const uint dst = ((branch * (grid.x * AM_DIT_PACK_HEADS_PER_GROUP) + bh) * p.length + row) * D;
-    if ((p.mode == 0 || p.mode == 2) && branch == 2) {
+    if ((p.mode == 0 && branch == 2) || (p.mode == 2 && branch == (Differential ? 2 : 1))) {
         out[dst + lane] = in[base + lane];
         out[dst + lane + 32] = in[base + lane + 32];
         return;
@@ -209,13 +243,22 @@ kernel void am_dit_pack(const device half* in [[buffer(0)]], const device half* 
     out[dst + lane + 32] = half(b * inv) * w[lane + 32];
 }
 
+#define AM_DIT_PACK(name, E, H, diff) \
+kernel void name(const device half* in [[buffer(0)]], const device half* qnorm [[buffer(1)]], \
+    const device half* knorm [[buffer(2)]], device half* out [[buffer(3)]], \
+    constant AMDitPack& p [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]], \
+    uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]], \
+    uint3 grid [[threadgroups_per_grid]]) { \
+    am_dit_pack_impl<E, H, diff>(in, qnorm, knorm, out, p, group, lane, simd, grid); \
+}
+
 namespace am_dit {
 constant constexpr uint BQ = AM_DIT_ATTN_QUERIES_PER_SIMDGROUP;
 
 using DeviceHead = tensor<device half, dextents<int, 2>, tensor_inline>;
 
 template <uint BK>
-struct DifferentialAttention {
+struct AttentionTile {
     using KeyTile = tensor<threadgroup half, extents<int, D, BK>, tensor_inline>;
     static constexpr constant auto qk_desc = matmul2d_descriptor(BQ, BK, D, false, true, false,
         matmul2d_descriptor::mode::multiply_accumulate);
@@ -279,19 +322,19 @@ struct DifferentialAttention {
     }
 };
 
-template <uint BK, uint Simdgroups>
+template <uint BK, uint Simdgroups, uint E, uint H, bool Differential>
 inline void attention(device half* query, device half* keys, device half* out, constant AMDitAttention& p,
     uint2 group, uint2 grid, uint tid, uint simd,
     threadgroup half* k_main, threadgroup half* k_diff, threadgroup half* value) {
-    using Tile = DifferentialAttention<BK>;
+    using Tile = AttentionTile<BK>;
     const uint qrow = (group.x * Simdgroups + simd) * BQ, bh = group.y;
     const uint qsize = grid.y * p.queries * D, ksize = grid.y * p.keys * D;
     const auto qe = dextents<int, 2>(D, p.queries);
     const DeviceHead q(query + bh * p.queries * D, qe);
-    const DeviceHead qdiff(query + bh * p.queries * D + (p.cross ? 1 : 3) * qsize, qe);
+    const DeviceHead qdiff(query + bh * p.queries * D + (Differential ? (p.cross ? 1 : 3) * qsize : 0), qe);
     const device half* k = keys + bh * p.keys * D + (p.cross ? 0 : 1) * ksize;
-    const device half* kdiff = keys + bh * p.keys * D + (p.cross ? 1 : 4) * ksize;
-    const device half* v = keys + bh * p.keys * D + 2 * ksize;
+    const device half* kdiff = keys + bh * p.keys * D + (Differential ? (p.cross ? 1 : 4) * ksize : 0);
+    const device half* v = keys + bh * p.keys * D + (p.cross && !Differential ? 1 : 2) * ksize;
 
     typename Tile::Softmax main_stats, diff_stats;
     typename Tile::Output main = typename Tile::PV{}.template get_destination_cooperative_tensor<
@@ -310,7 +353,7 @@ inline void attention(device half* query, device half* keys, device half* out, c
             const bool valid = i < count * D;
             *reinterpret_cast<threadgroup half4*>(k_main + i) =
                 valid ? *reinterpret_cast<const device half4*>(k + offset) : half4(0);
-            *reinterpret_cast<threadgroup half4*>(k_diff + i) =
+            if constexpr (Differential) *reinterpret_cast<threadgroup half4*>(k_diff + i) =
                 valid ? *reinterpret_cast<const device half4*>(kdiff + offset) : half4(0);
             *reinterpret_cast<threadgroup half4*>(value + i) =
                 valid ? *reinterpret_cast<const device half4*>(v + offset) : half4(0);
@@ -320,7 +363,7 @@ inline void attention(device half* query, device half* keys, device half* out, c
         if (qrow < p.queries) {
             typename Tile::Value values(value, extents<int, D, BK>());
             Tile::accumulate(q, typename Tile::KeyTile(k_main, extents<int, D, BK>()), values, qrow, p.queries, count, main_stats, main);
-            Tile::accumulate(qdiff, typename Tile::KeyTile(k_diff, extents<int, D, BK>()), values, qrow, p.queries, count, diff_stats, diff);
+            if constexpr (Differential) Tile::accumulate(qdiff, typename Tile::KeyTile(k_diff, extents<int, D, BK>()), values, qrow, p.queries, count, diff_stats, diff);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -332,26 +375,32 @@ inline void attention(device half* query, device half* keys, device half* out, c
         const uint row = qrow + idx[1], r = (i % 8) / 4;
         if (row < p.queries) {
             const half a = half(main[i] / main_stats.total[r]);
-            const half b = half(diff[i] / diff_stats.total[r]);
-            out[(batch * p.queries + row) * E + head * D + idx[0]] = a - b;
+            out[(batch * p.queries + row) * E + head * D + idx[0]] =
+                Differential ? a - half(diff[i] / diff_stats.total[r]) : a;
         }
     }
 }
 }
 
-#define AM_DIT_ATTENTION(name, simds) \
+#define AM_DIT_ATTENTION(name, simds, E, H, diff) \
 kernel void name(device half* query [[buffer(0)]], device half* keys [[buffer(1)]], \
     device half* out [[buffer(2)]], constant AMDitAttention& p [[buffer(3)]], \
     uint2 group [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]], \
     uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]]) { \
     constexpr uint BK = 32; \
-    threadgroup half k_main[BK * am_dit::D], k_diff[BK * am_dit::D], value[BK * am_dit::D]; \
-    am_dit::attention<BK, simds>(query, keys, out, p, group, grid, tid, simd, k_main, k_diff, value); \
+    threadgroup half k_main[BK * am_dit::D], k_diff[diff ? BK * am_dit::D : 1], value[BK * am_dit::D]; \
+    am_dit::attention<BK, simds, E, H, diff>(query, keys, out, p, group, grid, tid, simd, k_main, k_diff, value); \
 }
 
-AM_DIT_ATTENTION(am_dit_attention, 4)
-AM_DIT_ATTENTION(am_dit_attention_short, 2)
-#undef AM_DIT_ATTENTION
+AM_DIT_ATTENTION(am_dit_attention, 4, am_dit::E, am_dit::H, true)
+AM_DIT_ATTENTION(am_dit_attention_short, 2, am_dit::E, am_dit::H, true)
+
+
+AM_DIT_GLU_PROJ(am_dit_glu_proj, am_dit::E, am_dit::F)
+AM_DIT_RESIDUAL(am_dit_residual, am_dit::E)
+AM_DIT_PREPEND(am_dit_prepend, am_dit::E)
+AM_DIT_STRIP(am_dit_strip, am_dit::E)
+AM_DIT_PACK(am_dit_pack, am_dit::E, am_dit::H, true)
 
 kernel void am_dit_cfg_batch(const device half* state [[buffer(0)]], device half* batch [[buffer(1)]],
     uint i [[thread_position_in_grid]], uint n [[threads_per_grid]]) {

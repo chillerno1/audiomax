@@ -135,3 +135,4 @@ inline void am_gemm_glu(device T* input, device T* weights, device T* output,
 #include "t5gemma.metal"
 #include "dit.metal"
 #include "same_l.metal"
+#include "sa3_small.metal"

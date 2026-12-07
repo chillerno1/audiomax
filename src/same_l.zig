@@ -30,22 +30,22 @@ const Direction = enum(u32) { decode, encode };
 /// and MLX's relaxed GPU matrix products. Select that arithmetic for replay.
 pub const Precision = enum { fp32, mlx_gpu_fixture };
 
-const Region = struct {
+pub const Region = struct {
     offset: usize,
     len: usize,
 
-    fn slice(self: Region, bundle: *weights.WeightBundle) Slice {
+    pub fn slice(self: Region, bundle: *weights.WeightBundle) Slice {
         return .{ .buf = &bundle.arena.buffer, .offset = self.offset, .byte_len = self.len };
     }
 };
 
-fn tensor(bundle: *const weights.WeightBundle, prefix: []const u8, key: []const u8, shape: []const usize) !Region {
+pub fn tensor(bundle: *const weights.WeightBundle, prefix: []const u8, key: []const u8, shape: []const usize) !Region {
     var name_bytes: [96]u8 = undefined;
     const name = try std.fmt.bufPrint(&name_bytes, "{s}{s}", .{ prefix, key });
     const entry = bundle.archive.getEntry(name) orelse return error.MissingWeight;
     // A singleton spatial axis can be squeezed without moving any bytes.
     var conv_shape: [3]usize = undefined;
-    const expected = if (std.mem.eql(u8, key, "mapping.weight") and entry.ndim == 3) blk: {
+    const expected = if (std.mem.eql(u8, key, "mapping.weight") and shape.len == 2 and entry.ndim == 3) blk: {
         conv_shape = if (entry.dimensions()[2] == 1)
             .{ shape[0], shape[1], 1 }
         else
@@ -57,11 +57,11 @@ fn tensor(bundle: *const weights.WeightBundle, prefix: []const u8, key: []const 
     return .{ .offset = view.offset, .len = view.byte_len };
 }
 
-const Linear = struct {
+pub const Linear = struct {
     weight: Region,
     bias: ?Region,
 
-    fn load(bundle: *const weights.WeightBundle, prefix: []const u8, comptime key: []const u8, out: usize, in: usize, has_bias: bool) !Linear {
+    pub fn load(bundle: *const weights.WeightBundle, prefix: []const u8, comptime key: []const u8, out: usize, in: usize, has_bias: bool) !Linear {
         return .{
             .weight = try tensor(bundle, prefix, key ++ ".weight", &.{ out, in }),
             .bias = if (has_bias) try tensor(bundle, prefix, key ++ ".bias", &.{out}) else null,
@@ -69,7 +69,7 @@ const Linear = struct {
     }
 };
 
-const DyT = struct {
+pub const DyT = struct {
     alpha: Region,
     gamma: Region,
     beta: Region,
@@ -83,7 +83,7 @@ const DyT = struct {
     }
 };
 
-const Block = struct {
+pub const Block = struct {
     pre_norm: DyT,
     ff_norm: DyT,
     q_norm: DyT,
@@ -93,18 +93,18 @@ const Block = struct {
     glu: Linear,
     ff_out: Linear,
 
-    fn load(bundle: *const weights.WeightBundle, index: usize) !Block {
+    pub fn load(bundle: *const weights.WeightBundle, index: usize, comptime dim: usize, comptime inner: usize) !Block {
         var name: [24]u8 = undefined;
         const prefix = try std.fmt.bufPrint(&name, "blocks.{d}.", .{index});
         return .{
-            .pre_norm = try .load(bundle, prefix, "pre_norm", DIM),
-            .ff_norm = try .load(bundle, prefix, "ff_norm", DIM),
+            .pre_norm = try .load(bundle, prefix, "pre_norm", dim),
+            .ff_norm = try .load(bundle, prefix, "ff_norm", dim),
             .q_norm = try .load(bundle, prefix, "attn.q_norm", HEAD_DIM),
             .k_norm = try .load(bundle, prefix, "attn.k_norm", HEAD_DIM),
-            .qkv = try .load(bundle, prefix, "attn.to_qkv", 5 * DIM, DIM, false),
-            .attn_out = try .load(bundle, prefix, "attn.to_out", DIM, DIM, false),
-            .glu = try .load(bundle, prefix, "ff.glu_proj", 2 * FF_INNER, DIM, true),
-            .ff_out = try .load(bundle, prefix, "ff.proj_out", DIM, FF_INNER, true),
+            .qkv = try .load(bundle, prefix, "attn.to_qkv", 5 * dim, dim, false),
+            .attn_out = try .load(bundle, prefix, "attn.to_out", dim, dim, false),
+            .glu = try .load(bundle, prefix, "ff.glu_proj", 2 * inner, dim, true),
+            .ff_out = try .load(bundle, prefix, "ff.proj_out", dim, inner, true),
         };
     }
 };
@@ -240,7 +240,7 @@ const Model = struct {
         var bundle = try weights.open(allocator, io, ctx, dir, filename, &metrics);
         errdefer bundle.deinit();
         var blocks: [NUM_BLOCKS]Block = undefined;
-        for (&blocks, 0..) |*block, i| block.* = try .load(&bundle, i);
+        for (&blocks, 0..) |*block, i| block.* = try .load(&bundle, i, DIM, FF_INNER);
         return .{
             .bundle = bundle,
             .kernels = try .load(ctx, precision),
@@ -367,34 +367,35 @@ fn validateIO(input: Slice, output: Slice, latents: u32, direction: Direction) !
     try checkBuffer(output, if (direction == .encode) latent_elements else patch_elements);
 }
 
-const Window = struct {
+pub const Window = struct {
     start: u32 = 0,
     len: u32,
     dest: u32 = 0,
     keep_from: u32 = 0,
     keep_len: u32,
 
-    fn full(latents: u32) Window {
+    pub fn full(latents: u32) Window {
         return .{ .len = latents, .keep_len = latents };
     }
 
-    fn next(latents: u32, written: u32) Window {
-        const first = chunk_size + overlap;
-        if (latents <= kernel_size) return full(latents);
-        if (written == 0) return .{ .len = kernel_size, .keep_len = first };
+    pub fn next(latents: u32, written: u32, chunk: u32, ovl: u32) Window {
+        const kernel = chunk + 2 * ovl;
+        const first = chunk + ovl;
+        if (latents <= kernel) return full(latents);
+        if (written == 0) return .{ .len = kernel, .keep_len = first };
         const remaining = latents - written;
         if (remaining >= first) return .{
-            .start = written - overlap,
-            .len = kernel_size,
+            .start = written - ovl,
+            .len = kernel,
             .dest = written,
-            .keep_from = overlap,
-            .keep_len = chunk_size,
+            .keep_from = ovl,
+            .keep_len = chunk,
         };
         return .{
-            .start = latents - kernel_size,
-            .len = kernel_size,
+            .start = latents - kernel,
+            .len = kernel,
             .dest = written,
-            .keep_from = kernel_size - remaining,
+            .keep_from = kernel - remaining,
             .keep_len = remaining,
         };
     }
@@ -457,7 +458,7 @@ pub const DecodeSession = struct {
     /// Commits exactly one window. Returns null once all patches are ready.
     pub fn nextChunk(self: *DecodeSession, ctx: Ctx) !?Progress {
         if (self.written == self.latents) return null;
-        const window = Window.next(self.latents, self.written);
+        const window = Window.next(self.latents, self.written, chunk_size, overlap);
         try ctx.begin(false);
         errdefer ctx.discard();
         try self.decoder.model.record(ctx, self.scratch, self.input, self.output, self.latents, window, .decode);

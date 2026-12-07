@@ -152,6 +152,18 @@ inline float am_same_l_dyt_value(float x, float alpha, float gamma, float beta) 
     return gamma * precise::tanh(alpha * x) + beta;
 }
 
+template <uint dim>
+inline void dyt_impl(
+    const device float* input, device float* output,
+    const device float* alpha, const device float* gamma,
+    const device float* beta, constant uint& tokens,
+    uint i
+) {
+    if (i >= tokens * dim) return;
+    const uint col = i % dim;
+    output[i] = am_same_l_dyt_value(input[i], alpha[0], gamma[col], beta[col]);
+}
+
 [[host_name("am_same_l_dyt")]]
 kernel void am_same_l_dyt(
     const device float* input [[buffer(0)]], device float* output [[buffer(1)]],
@@ -159,9 +171,7 @@ kernel void am_same_l_dyt(
     const device float* beta [[buffer(4)]], constant uint& tokens [[buffer(5)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= tokens * dim) return;
-    const uint col = i % dim;
-    output[i] = am_same_l_dyt_value(input[i], alpha[0], gamma[col], beta[col]);
+    dyt_impl<AM_SAME_L_DIM>(input, output, alpha, gamma, beta, tokens, i);
 }
 
 [[host_name("am_same_l_rope_table")]]
@@ -176,18 +186,18 @@ kernel void am_same_l_rope_table(
     rope[i] = float2(fast::cos(phase), fast::sin(phase));
 }
 
-[[host_name("am_same_l_qk")]]
-kernel void am_same_l_qk(
-    device float* qkv [[buffer(0)]], const device float2* rope [[buffer(1)]],
-    const device float* qa [[buffer(2)]], const device float* qg [[buffer(3)]],
-    const device float* qb [[buffer(4)]], const device float* ka [[buffer(5)]],
-    const device float* kg [[buffer(6)]], const device float* kb [[buffer(7)]],
-    constant uint& tokens [[buffer(8)]], uint i [[thread_position_in_grid]]
+template <uint dim, uint heads, uint rope_period>
+inline void qk_impl(
+    device float* qkv, const device float2* rope,
+    const device float* qa, const device float* qg,
+    const device float* qb, const device float* ka,
+    const device float* kg, const device float* kb,
+    constant uint& tokens, uint i
 ) {
     constexpr uint pairs = head_dim / 2;
     if (i >= tokens * 4 * dim / 2) return;
     const uint token = i / (4 * dim / 2), component = (i / (dim / 2)) % 4;
-    const uint head = i / pairs % AM_SAME_L_NUM_HEADS, pair = i % pairs;
+    const uint head = i / pairs % heads, pair = i % pairs;
     const uint qkv_component = component + uint(component >= 2);
     const bool is_q = (component % 2) == 0;
     const device float* gamma = is_q ? qg : kg;
@@ -199,13 +209,24 @@ kernel void am_same_l_qk(
     const float x = am_same_l_dyt_value(qkv[base + lo], alpha, gamma[lo], beta[lo]);
     const float y = am_same_l_dyt_value(qkv[base + hi], alpha, gamma[hi], beta[hi]);
     if (rotate) {
-        const float2 cs = rope[token * rope_half + pair];
+        const float2 cs = rope[(token % rope_period) * rope_half + pair];
         qkv[base + lo] = x * cs.x - y * cs.y;
         qkv[base + hi] = x * cs.y + y * cs.x;
     } else {
         qkv[base + lo] = x;
         qkv[base + hi] = y;
     }
+}
+
+[[host_name("am_same_l_qk")]]
+kernel void am_same_l_qk(
+    device float* qkv [[buffer(0)]], const device float2* rope [[buffer(1)]],
+    const device float* qa [[buffer(2)]], const device float* qg [[buffer(3)]],
+    const device float* qb [[buffer(4)]], const device float* ka [[buffer(5)]],
+    const device float* kg [[buffer(6)]], const device float* kb [[buffer(7)]],
+    constant uint& tokens [[buffer(8)]], uint i [[thread_position_in_grid]]
+) {
+    qk_impl<AM_SAME_L_DIM, AM_SAME_L_NUM_HEADS, (1u << 31)>(qkv, rope, qa, qg, qb, ka, kg, kb, tokens, i);
 }
 
 // A SIMD group shares one query. All 17 queries reuse each K1/K2/V tile.
@@ -304,26 +325,21 @@ inline uint2 fragment_pos(uint lane, uint element) {
                  ((lane >> 1) & 3) + ((lane >> 2) & 4) + (element >> 2) * 8);
 }
 
-[[host_name("am_same_l_swa_mlx")]]
-kernel void am_same_l_swa_mlx(
-    const device float* qkv [[buffer(0)]], device float* output [[buffer(1)]],
-    constant uint& tokens [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
+template <uint dim, uint group_size, uint Threads, bool Chunked>
+inline void attention_mlx(const device float* qkv, device float* output, uint tokens,
+    uint2 group, uint tid, uint simd, uint lane,
+    threadgroup float* k1, threadgroup float* k2, threadgroup float* v, threadgroup float* first) {
     #pragma clang fp reassociate(off) contract(off)
     using QK = Matmul16<true>;
     using PV = Matmul16<false>;
     constexpr uint key_tile = 32;
-    constexpr uint window = 3 * group_size;
-    threadgroup float k1[key_tile * head_dim], k2[key_tile * head_dim];
-    threadgroup float v[key_tile * head_dim], first[group_size * head_dim];
+    constexpr uint window = Chunked ? group_size : 3 * group_size;
     const uint head = group.y * head_dim;
     const uint query_base = group.x * group_size;
     const uint q_start = (simd / 2) * 16;
     const bool second = (simd & 1) != 0;
-    const bool single = tokens == group_size;
-    const int kv_start = single ? 0 : int(query_base) - int(group_size);
+    const bool single = Chunked || tokens == group_size;
+    const int kv_start = Chunked ? int(query_base) : single ? 0 : int(query_base) - int(group_size);
     const uint window_len = single ? group_size : window;
     const threadgroup float* keys = second ? k2 : k1;
     const float min_score = -FLT_MAX;
@@ -341,7 +357,7 @@ kernel void am_same_l_swa_mlx(
         const int first_key = kv_start + int(start);
         const uint valid_from = uint(max(0, -first_key));
         const uint valid_to = min(min(key_tile, window_len - start), uint(int(tokens) - first_key));
-        for (uint i = tid + valid_from * head_dim; i < valid_to * head_dim; i += 128) {
+        for (uint i = tid + valid_from * head_dim; i < valid_to * head_dim; i += Threads) {
             const uint base = (uint(first_key + int(i / head_dim)) * 5) * dim + head + i % head_dim;
             k1[i] = qkv[base + dim];
             k2[i] = qkv[base + 4 * dim];
@@ -461,6 +477,17 @@ kernel void am_same_l_swa_mlx(
             }
         }
     }
+}
+
+[[host_name("am_same_l_swa_mlx")]]
+kernel void am_same_l_swa_mlx(
+    const device float* qkv [[buffer(0)]], device float* output [[buffer(1)]],
+    constant uint& tokens [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float k1[32 * head_dim], k2[32 * head_dim], v[32 * head_dim], first[group_size * head_dim];
+    attention_mlx<AM_SAME_L_DIM, AM_SAME_L_SUB_CHUNK_SIZE, 128, false>(qkv, output, tokens, group, tid, simd, lane, k1, k2, v, first);
 }
 
 } // namespace same_l

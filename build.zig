@@ -47,6 +47,7 @@ pub fn build(b: *std.Build) void {
         .{ "test-t5gemma", "Run T5Gemma track tests", "src/t5gemma_tests.zig" },
         .{ "test-dit", "Run DiT track tests", "src/dit_tests.zig" },
         .{ "test-same-l", "Run SAME-L track tests", "src/same_l_tests.zig" },
+        .{ "test-sa3-small", "Run Small-Music schema, parity and lifecycle tests", "src/sa3_small_tests.zig" },
         .{ "test-integration", "Run the multi-model HTTP and job runner integration tests", "src/server_tests.zig" },
     };
     inline for (suites, 0..) |suite, i| {

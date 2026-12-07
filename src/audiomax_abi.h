@@ -5,5 +5,6 @@
 #include "t5gemma_abi.h"
 #include "dit_abi.h"
 #include "same_l_abi.h"
+#include "sa3_small_abi.h"
 
 #endif

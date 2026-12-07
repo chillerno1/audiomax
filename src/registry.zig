@@ -2,6 +2,7 @@
 const std = @import("std");
 const api = @import("backend.zig");
 const sa3 = @import("sa3_backend.zig");
+const sa3_small = @import("sa3_small_backend.zig");
 const Precision = @import("same_l.zig").Precision;
 
 pub const max_models = 16;
@@ -101,7 +102,7 @@ pub const ModelRegistry = struct {
 };
 
 const Factories = struct {
-    const table = .{sa3.Backend};
+    const table = .{ sa3.Backend, sa3_small.Backend };
 };
 
 /// Storage for compiled-in model factories. Keep at a stable address while
