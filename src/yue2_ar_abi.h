@@ -11,7 +11,7 @@
 
 typedef struct {
     unsigned int position;
-    unsigned int first_row;
+    unsigned int partial_offset;
     unsigned int splits;
 } AMYue2ArAttention;
 

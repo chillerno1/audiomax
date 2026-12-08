@@ -117,9 +117,13 @@ pub const ResourceEstimate = struct {
     weight_bytes: u64,
     scratch_bytes: u64,
     estimated_units: u64,
+    /// Optional peak including all retained weights and the largest active stage.
+    cached_peak_bytes: ?u64 = null,
 };
 
 pub const Timings = struct {
+    /// YuE2 tower initialization within the score, music, sample and decode timings.
+    tower_load_ms: f64 = 0,
     score_ms: f64 = 0,
     music_ms: f64 = 0,
     t5_ms: f64 = 0,
@@ -177,6 +181,8 @@ pub const AudioBackend = struct {
         describe: *const fn (*const anyopaque) ModelDescriptor,
         estimate: *const fn (*const anyopaque, Request) anyerror!ResourceEstimate,
         load: *const fn (*anyopaque, Context) anyerror!void,
+        /// Required for backends advertising cached_peak_bytes. Called while idle.
+        setCacheEnabled: ?*const fn (*anyopaque, bool) void = null,
         isLoaded: *const fn (*const anyopaque) bool,
         residentBytes: *const fn (*const anyopaque) u64,
         unload: *const fn (*anyopaque) void,

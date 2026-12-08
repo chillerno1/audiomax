@@ -94,6 +94,22 @@ AM_MPP_KERNEL(am_gemm_bf16_f32_nax, bfloat, float, false, 32, 64)
 
 #undef AM_MPP_KERNEL
 
+// The AR hidden-width projections have aligned rows of 512 bfloat4s.
+template <uint Rows>
+inline void am_dot_bf16_2048(const device bfloat4* x, const device bfloat4* w,
+    thread float (&acc)[Rows], uint lane) {
+    for (uint k = lane; k < 512; k += 64) {
+        #pragma unroll
+        for (uint u = 0; u < 2; ++u) {
+            const uint i = k + 32 * u;
+            const float4 weight = float4(w[i]);
+            #pragma unroll
+            for (uint r = 0; r < Rows; ++r)
+                acc[r] += dot(float4(x[r * 512 + i]), weight);
+        }
+    }
+}
+
 // One SIMDgroup per output column. Reuse each weight load for every input row.
 template <typename Out, uint Rows>
 inline void am_gemm_bf16_skinny(
@@ -102,34 +118,39 @@ inline void am_gemm_bf16_skinny(
 ) {
     const device bfloat* weights = B + size_t(col) * p.K;
     float acc[Rows] = {};
-    // Peel the first few elements so even a ragged or offset weight row can
-    // use aligned vector loads through the middle. The final lanes cover the tail.
-    const uint misalignment = uint(reinterpret_cast<ulong>(weights) & 7);
-    const uint lead = min(((8 - misalignment) & 7) / 2, p.K);
-    const uint vectors = (p.K - lead) / 4;
-    const auto w4 = reinterpret_cast<const device bfloat4*>(weights + lead);
-    const bool vector_a = ((reinterpret_cast<ulong>(A + lead) & 7) == 0) && p.K % 4 == 0;
-    for (uint k = lane; k < vectors; k += 32) {
-        const float4 weight = float4(w4[k]);
-        #pragma unroll
-        for (uint row = 0; row < Rows; ++row) {
-            const auto input = A + size_t(row) * p.K + lead;
-            float4 x;
-            if (vector_a) {
-                x = float4(reinterpret_cast<const device bfloat4*>(input)[k]);
-            } else {
-                const auto ptr = input + 4 * k;
-                x = float4(float(ptr[0]), float(ptr[1]), float(ptr[2]), float(ptr[3]));
+    if (p.K == 2048 && ((reinterpret_cast<ulong>(weights) | reinterpret_cast<ulong>(A)) & 7) == 0) {
+        am_dot_bf16_2048<Rows>(reinterpret_cast<const device bfloat4*>(A),
+            reinterpret_cast<const device bfloat4*>(weights), acc, lane);
+    } else {
+        // Peel the first few elements so even a ragged or offset weight row can
+        // use aligned vector loads through the middle. The final lanes cover the tail.
+        const uint misalignment = uint(reinterpret_cast<ulong>(weights) & 7);
+        const uint lead = min(((8 - misalignment) & 7) / 2, p.K);
+        const uint vectors = (p.K - lead) / 4;
+        const auto w4 = reinterpret_cast<const device bfloat4*>(weights + lead);
+        const bool vector_a = ((reinterpret_cast<ulong>(A + lead) & 7) == 0) && p.K % 4 == 0;
+        for (uint k = lane; k < vectors; k += 32) {
+            const float4 weight = float4(w4[k]);
+            #pragma unroll
+            for (uint row = 0; row < Rows; ++row) {
+                const auto input = A + size_t(row) * p.K + lead;
+                float4 x;
+                if (vector_a) {
+                    x = float4(reinterpret_cast<const device bfloat4*>(input)[k]);
+                } else {
+                    const auto ptr = input + 4 * k;
+                    x = float4(float(ptr[0]), float(ptr[1]), float(ptr[2]), float(ptr[3]));
+                }
+                acc[row] += dot(x, weight);
             }
-            acc[row] += dot(x, weight);
         }
-    }
-    const uint edge = lane < lead ? lane : vectors * 4 + lane;
-    if (edge < p.K) {
-        const float weight = float(weights[edge]);
-        #pragma unroll
-        for (uint row = 0; row < Rows; ++row)
-            acc[row] = fma(float(A[size_t(row) * p.K + edge]), weight, acc[row]);
+        const uint edge = lane < lead ? lane : vectors * 4 + lane;
+        if (edge < p.K) {
+            const float weight = float(weights[edge]);
+            #pragma unroll
+            for (uint row = 0; row < Rows; ++row)
+                acc[row] = fma(float(A[size_t(row) * p.K + edge]), weight, acc[row]);
+        }
     }
     #pragma unroll
     for (uint row = 0; row < Rows; ++row) {

@@ -1,5 +1,44 @@
 #include "yue2_ar_abi.h"
 
+// Keep the checkpoint projections separate in the weight arena. Each SIMDgroup
+// selects one output column, with the same reduction order as skinny GEMV.
+template <uint Rows>
+inline void ar_project(const device bfloat4* x, const device bfloat4* w,
+    device bfloat* out, uint width, uint col, uint lane) {
+    float acc[Rows] = {};
+    am_dot_bf16_2048<Rows>(x, w + col * (AM_YUE2_AR_HIDDEN / 4), acc, lane);
+    #pragma unroll
+    for (uint r = 0; r < Rows; ++r) {
+        const float value = simd_sum(acc[r]);
+        if (lane == 0) out[r * width + col] = bfloat(value);
+    }
+}
+
+kernel void am_yue2_ar_qkv(const device bfloat4* x [[buffer(0)]],
+    const device bfloat4* wq [[buffer(1)]], const device bfloat4* wk [[buffer(2)]],
+    const device bfloat4* wv [[buffer(3)]], device bfloat* q [[buffer(4)]],
+    device bfloat* k [[buffer(5)]], device bfloat* v [[buffer(6)]], constant uint& rows [[buffer(7)]],
+    uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint qn = AM_YUE2_AR_HIDDEN;
+    constexpr uint kn = AM_YUE2_AR_KV_HEADS * AM_YUE2_AR_HEAD_DIM;
+    const uint id = group * 4 + sg;
+    const auto weight = id < qn ? wq : id < qn + kn ? wk : wv;
+    const auto out = id < qn ? q : id < qn + kn ? k : v;
+    const uint col = id < qn ? id : (id - qn) % kn;
+    const uint width = id < qn ? qn : kn;
+    switch (rows) {
+        case 1: ar_project<1>(x, weight, out, width, col, lane); break;
+        case 2: ar_project<2>(x, weight, out, width, col, lane); break;
+        case 3: ar_project<3>(x, weight, out, width, col, lane); break;
+    }
+}
+
+template <typename T>
+inline device T* ar_stream(uint index, device T* c, device T* u, device T* s) {
+    return index == 0 ? c : index == 1 ? u : s;
+}
+
 kernel void am_yue2_ar_embed(const device uint* ids [[buffer(0)]],
     const device bfloat4* table [[buffer(1)]], device float4* hidden [[buffer(2)]],
     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -31,14 +70,18 @@ kernel void am_yue2_ar_norm(const device float4* hidden [[buffer(0)]],
 kernel void am_yue2_ar_rope_cache(const device bfloat* q [[buffer(0)]],
     const device bfloat* k [[buffer(1)]], const device bfloat4* v [[buffer(2)]],
     const device bfloat* qw [[buffer(3)]], const device bfloat* kw [[buffer(4)]],
-    device half* cache_k [[buffer(5)]], device half4* cache_v [[buffer(6)]],
-    constant AMYue2ArAttention& p [[buffer(7)]], device float* q_rot [[buffer(8)]],
-    uint2 group [[threadgroup_position_in_grid]],
+    device half* keys0 [[buffer(5)]], device half* keys1 [[buffer(6)]], device half* keys2 [[buffer(7)]],
+    device half4* vals0 [[buffer(8)]], device half4* vals1 [[buffer(9)]], device half4* vals2 [[buffer(10)]],
+    constant AMYue2ArAttention* params [[buffer(11)]], device float* q_rot [[buffer(12)]],
+    uint3 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint d = AM_YUE2_AR_HEAD_DIM;
     constexpr uint nq = AM_YUE2_AR_Q_HEADS;
     constexpr uint nk = AM_YUE2_AR_KV_HEADS;
-    const uint row = p.first_row + group.y;
+    const auto cache_k = ar_stream(group.z, keys0, keys1, keys2);
+    const auto cache_v = ar_stream(group.z, vals0, vals1, vals2);
+    const auto p = params[group.z];
+    const uint row = group.z + group.y;
     const uint position = p.position + group.y;
     const bool is_k = group.x >= nq;
     const uint head = is_k ? group.x - nq : group.x;
@@ -132,35 +175,41 @@ inline Softmax merge_simds(Softmax local, threadgroup float* peaks, threadgroup 
 
 } // namespace yue2_ar
 
-kernel void am_yue2_ar_prefill_attention(const device float4* q [[buffer(0)]],
-    const device half4* k [[buffer(1)]], const device half4* v [[buffer(2)]],
-    device float4* out [[buffer(3)]], constant AMYue2ArAttention& p [[buffer(4)]],
-    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+kernel void am_yue2_ar_prefill_attention(const device float4* q [[buffer(12)]],
+    const device half4* keys0 [[buffer(5)]], const device half4* vals0 [[buffer(8)]],
+    device bfloat4* out [[buffer(13)]], constant AMYue2ArAttention* params [[buffer(11)]],
+    uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
     using namespace yue2_ar;
     threadgroup float peaks[groups], masses[groups];
     threadgroup float4 values[groups * vectors];
-    const uint slot = ((p.first_row + group.y) * nq + group.x) * vectors + lane;
-    const auto local = attend(k, v, q[slot], group.x / 2, 0, p.position + group.y + 1, lane, sg);
+    const uint slot = (group.y * nq + group.x) * vectors + lane;
+    const auto local = attend(keys0, vals0, q[slot], group.x / 2, 0, params[0].position + group.y + 1, lane, sg);
     const auto final = merge_simds(local, peaks, masses, values, lane, sg);
-    if (sg == 0) out[slot] = final.value / final.mass;
+    if (sg == 0) out[slot] = bfloat4(final.value / final.mass);
 }
 
-kernel void am_yue2_ar_split_attention(const device float4* q [[buffer(0)]],
-    const device half4* k [[buffer(1)]], const device half4* v [[buffer(2)]],
-    device float* partial [[buffer(3)]], constant AMYue2ArAttention& p [[buffer(4)]],
-    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+kernel void am_yue2_ar_split_attention(const device float4* q [[buffer(12)]],
+    const device half4* keys0 [[buffer(5)]], const device half4* keys1 [[buffer(6)]],
+    const device half4* keys2 [[buffer(7)]], const device half4* vals0 [[buffer(8)]],
+    const device half4* vals1 [[buffer(9)]], const device half4* vals2 [[buffer(10)]],
+    device float* partial [[buffer(14)]], constant AMYue2ArAttention* params [[buffer(11)]],
+    uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
     using namespace yue2_ar;
     threadgroup float peaks[groups], masses[groups];
     threadgroup float4 values[groups * vectors];
-    const uint slot = (p.first_row * nq + group.x) * vectors + lane;
+    const auto p = params[group.z];
+    if (group.y >= p.splits) return;
+    const uint slot = (group.z * nq + group.x) * vectors + lane;
     const uint first = group.y * AM_YUE2_AR_SPLIT_ROWS;
     const uint end = min(first + AM_YUE2_AR_SPLIT_ROWS, p.position + 1);
+    const auto k = ar_stream(group.z, keys0, keys1, keys2);
+    const auto v = ar_stream(group.z, vals0, vals1, vals2);
     const auto local = attend(k, v, q[slot], group.x / 2, first, end, lane, sg);
     const auto final = merge_simds(local, peaks, masses, values, lane, sg);
     if (sg != 0) return;
-    auto dst = partial + (group.x * p.splits + group.y) * AM_YUE2_AR_PARTIAL_WIDTH;
+    auto dst = partial + p.partial_offset + (group.x * p.splits + group.y) * AM_YUE2_AR_PARTIAL_WIDTH;
     for (uint i = 0; i < 4; ++i) dst[lane * 4 + i] = final.value[i];
     if (lane == 0) {
         dst[128] = final.peak;
@@ -168,11 +217,12 @@ kernel void am_yue2_ar_split_attention(const device float4* q [[buffer(0)]],
     }
 }
 
-kernel void am_yue2_ar_merge_attention(const device float* partial [[buffer(0)]],
-    device float4* out [[buffer(1)]], constant AMYue2ArAttention& p [[buffer(2)]],
-    uint head [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void am_yue2_ar_merge_attention(const device float* partial [[buffer(14)]],
+    device bfloat4* out [[buffer(13)]], constant AMYue2ArAttention* params [[buffer(11)]],
+    uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     using namespace yue2_ar;
-    const auto src = partial + head * p.splits * AM_YUE2_AR_PARTIAL_WIDTH;
+    const auto p = params[group.z];
+    const auto src = partial + p.partial_offset + group.x * p.splits * AM_YUE2_AR_PARTIAL_WIDTH;
     float peak = -INFINITY;
     for (uint s = 0; s < p.splits; ++s)
         peak = max(peak, src[s * AM_YUE2_AR_PARTIAL_WIDTH + 128]);
@@ -184,25 +234,44 @@ kernel void am_yue2_ar_merge_attention(const device float* partial [[buffer(0)]]
         mass += w * row[129];
         value += w * float4(row[4 * lane], row[4 * lane + 1], row[4 * lane + 2], row[4 * lane + 3]);
     }
-    out[(p.first_row * nq + head) * vectors + lane] = value / mass;
+    out[(group.z * nq + group.x) * vectors + lane] = bfloat4(value / mass);
 }
 
 kernel void am_yue2_ar_swiglu(const device float4* gate [[buffer(0)]],
-    const device float4* up [[buffer(1)]], device float4* ff [[buffer(2)]],
+    const device float4* up [[buffer(1)]], device bfloat4* ff [[buffer(2)]],
     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     constexpr uint width = AM_YUE2_AR_FF / 4;
     for (uint i = tid; i < width; i += 128) {
         const uint j = row * width + i;
         const float4 g = gate[j];
-        ff[j] = (g / (1.0f + exp(-g))) * up[j];
+        ff[j] = bfloat4((g / (1.0f + exp(-g))) * up[j]);
     }
 }
 
-kernel void am_yue2_ar_pack(const device float4* x [[buffer(0)]],
-    device bfloat4* packed [[buffer(1)]], constant uint& width [[buffer(2)]],
-    uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    for (uint i = tid; i < width / 4; i += 128) {
-        const uint j = row * (width / 4) + i;
-        packed[j] = bfloat4(x[j]);
+template <uint Rows>
+inline void ar_gate_up(const device bfloat4* x, const device bfloat4* gate,
+    const device bfloat4* up, device bfloat* out, uint col, uint lane) {
+    constexpr uint width = AM_YUE2_AR_HIDDEN / 4;
+    float g[Rows] = {}, u[Rows] = {};
+    am_dot_bf16_2048<Rows>(x, gate + col * width, g, lane);
+    am_dot_bf16_2048<Rows>(x, up + col * width, u, lane);
+    #pragma unroll
+    for (uint r = 0; r < Rows; ++r) {
+        const float gate_value = simd_sum(g[r]);
+        const float up_value = simd_sum(u[r]);
+        if (lane == 0) out[r * AM_YUE2_AR_FF + col] = bfloat((gate_value / (1.0f + exp(-gate_value))) * up_value);
+    }
+}
+
+kernel void am_yue2_ar_gate_up(const device bfloat4* x [[buffer(0)]],
+    const device bfloat4* gate [[buffer(1)]], const device bfloat4* up [[buffer(2)]],
+    device bfloat* out [[buffer(3)]], constant uint& rows [[buffer(4)]],
+    uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint col = group * 4 + sg;
+    switch (rows) {
+        case 1: ar_gate_up<1>(x, gate, up, out, col, lane); break;
+        case 2: ar_gate_up<2>(x, gate, up, out, col, lane); break;
+        case 3: ar_gate_up<3>(x, gate, up, out, col, lane); break;
     }
 }

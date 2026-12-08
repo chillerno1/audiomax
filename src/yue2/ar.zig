@@ -68,6 +68,7 @@ const Layer = struct {
 };
 
 const Kernels = struct {
+    qkv: metal.KernelId,
     embed: metal.KernelId,
     norm: metal.KernelId,
     rope_cache: metal.KernelId,
@@ -75,7 +76,7 @@ const Kernels = struct {
     split_attention: metal.KernelId,
     merge_attention: metal.KernelId,
     swiglu: metal.KernelId,
-    pack: metal.KernelId,
+    gate_up: metal.KernelId,
 
     fn load(ctx: metal.MetalCtx) !Kernels {
         var self: Kernels = undefined;
@@ -94,7 +95,6 @@ const Scratch = struct {
     k: metal.MetalBuf,
     v: metal.MetalBuf,
     q_rot: metal.MetalBuf,
-    attention: metal.MetalBuf,
     gate: metal.MetalBuf,
     up: metal.MetalBuf,
     ff: metal.MetalBuf,
@@ -103,15 +103,14 @@ const Scratch = struct {
         const row_bytes = .{
             .ids = @sizeOf(u32),
             .state = hidden * @sizeOf(f32),
-            .input_bf16 = ff_width * @sizeOf(u16),
+            .input_bf16 = hidden * @sizeOf(u16),
             .q = hidden * @sizeOf(u16),
             .k = kv_width * @sizeOf(u16),
             .v = kv_width * @sizeOf(u16),
             .q_rot = hidden * @sizeOf(f32),
-            .attention = hidden * @sizeOf(f32),
             .gate = ff_width * @sizeOf(f32),
             .up = ff_width * @sizeOf(f32),
-            .ff = ff_width * @sizeOf(f32),
+            .ff = ff_width * @sizeOf(u16),
         };
         var self: Scratch = undefined;
         self.rows = rows;
@@ -150,7 +149,6 @@ pub const Engine = struct {
     nax: gemm.Kernel,
     skinny: gemm.Kernel,
     qkv_nax: gemm.Kernel,
-    qkv_skinny: gemm.Kernel,
     partial: metal.MetalBuf,
     logits: metal.MetalBuf,
     scratch: Scratch,
@@ -184,7 +182,6 @@ pub const Engine = struct {
         self.nax = try .load(ctx, .am_gemm_bf16_f32_nax);
         self.skinny = try .load(ctx, .am_gemm_bf16_f32_decode);
         self.qkv_nax = try .load(ctx, .am_gemm_bf16_nax);
-        self.qkv_skinny = try .load(ctx, .am_gemm_bf16_decode);
         self.partial = try ctx.allocShared(3 * partial_bytes);
         errdefer self.partial.deinit();
         self.logits = try ctx.allocShared(3 * config.vocab_size * @sizeOf(f32));
@@ -259,7 +256,6 @@ pub const Engine = struct {
         @memcpy(s.ids.asSlice(u32)[0..ids.len], ids);
         const m: u32 = @intCast(ids.len);
         const kernel = if (m < 4) self.skinny else self.nax;
-        const qkv_kernel = if (m < 4) self.qkv_skinny else self.qkv_nax;
 
         const ctx = self.ctx;
         try ctx.begin(false);
@@ -271,22 +267,40 @@ pub const Engine = struct {
 
         for (self.layers, 0..) |layer, l| {
             self.norm(0, m, layer.input_norm);
-            try self.linear(qkv_kernel, m, hidden, hidden, layer.q, &s.q, 0);
-            try self.linear(qkv_kernel, m, kv_width, hidden, layer.k, &s.k, 0);
-            try self.linear(qkv_kernel, m, kv_width, hidden, layer.v, &s.v, 0);
-            for (streams, 0..) |stream, i|
-                self.attention(stream, layer, l, @intCast(i), @intCast(advance));
-            self.pack(&s.attention, m, hidden);
-            try self.linear(kernel, m, hidden, hidden, layer.o, &s.state, gemm.residual);
+            if (m < 4) {
+                ctx.setBuf(&s.input_bf16, 0, 0);
+                layer.q.setOn(ctx, 1);
+                layer.k.setOn(ctx, 2);
+                layer.v.setOn(ctx, 3);
+                ctx.setBuf(&s.q, 0, 4);
+                ctx.setBuf(&s.k, 0, 5);
+                ctx.setBuf(&s.v, 0, 6);
+                ctx.setBytes(std.mem.asBytes(&m), 7);
+                ctx.dispatchThreadgroups(self.kernels.qkv, .{ (hidden + 2 * kv_width) / 4, 1, 1 }, .{ 128, 1, 1 });
+            } else {
+                try self.linear(self.qkv_nax, m, hidden, hidden, &s.input_bf16, layer.q, &s.q, 0);
+                try self.linear(self.qkv_nax, m, kv_width, hidden, &s.input_bf16, layer.k, &s.k, 0);
+                try self.linear(self.qkv_nax, m, kv_width, hidden, &s.input_bf16, layer.v, &s.v, 0);
+            }
+            self.attention(streams, layer, l, @intCast(advance));
+            try self.linear(kernel, m, hidden, hidden, &s.input_bf16, layer.o, &s.state, gemm.residual);
             self.norm(0, m, layer.post_norm);
-            try self.linear(kernel, m, ff_width, hidden, layer.gate, &s.gate, 0);
-            try self.linear(kernel, m, ff_width, hidden, layer.up, &s.up, 0);
-            ctx.setBuf(&s.gate, 0, 0);
-            ctx.setBuf(&s.up, 0, 1);
-            ctx.setBuf(&s.ff, 0, 2);
-            ctx.dispatchThreadgroups(self.kernels.swiglu, .{ m, 1, 1 }, .{ thread_count, 1, 1 });
-            self.pack(&s.ff, m, ff_width);
-            try self.linear(kernel, m, hidden, ff_width, layer.down, &s.state, gemm.residual);
+            if (m < 4) {
+                ctx.setBuf(&s.input_bf16, 0, 0);
+                layer.gate.setOn(ctx, 1);
+                layer.up.setOn(ctx, 2);
+                ctx.setBuf(&s.ff, 0, 3);
+                ctx.setBytes(std.mem.asBytes(&m), 4);
+                ctx.dispatchThreadgroups(self.kernels.gate_up, .{ ff_width / 4, 1, 1 }, .{ 128, 1, 1 });
+            } else {
+                try self.linear(kernel, m, ff_width, hidden, &s.input_bf16, layer.gate, &s.gate, 0);
+                try self.linear(kernel, m, ff_width, hidden, &s.input_bf16, layer.up, &s.up, 0);
+                ctx.setBuf(&s.gate, 0, 0);
+                ctx.setBuf(&s.up, 0, 1);
+                ctx.setBuf(&s.ff, 0, 2);
+                ctx.dispatchThreadgroups(self.kernels.swiglu, .{ m, 1, 1 }, .{ thread_count, 1, 1 });
+            }
+            try self.linear(kernel, m, hidden, ff_width, &s.ff, layer.down, &s.state, gemm.residual);
         }
 
         var output_len: usize = 0;
@@ -294,7 +308,7 @@ pub const Engine = struct {
             const output_rows: u32 = if (is_prefill) 1 else m;
             self.norm(m - output_rows, output_rows, self.norm_weight);
             const weight = try self.head_weight.subslice(@as(usize, w.start) * hidden * 2, @as(usize, w.len()) * hidden * 2);
-            try self.linear(kernel, output_rows, w.len(), hidden, weight, &self.logits, 0);
+            try self.linear(kernel, output_rows, w.len(), hidden, &s.input_bf16, weight, &self.logits, 0);
             output_len = @as(usize, output_rows) * w.len();
         }
         self.last_gpu_ms = try ctx.commitWait();
@@ -304,8 +318,8 @@ pub const Engine = struct {
         return self.logits.asSlice(f32)[0..output_len];
     }
 
-    fn linear(self: *Engine, kernel: gemm.Kernel, m: u32, n: u32, k: u32, weight: metal.BufferSlice, out: *metal.MetalBuf, flags: u32) !void {
-        try gemm.dispatch(self.ctx, kernel, .{ .M = m, .N = n, .K = k, .flags = flags }, .whole(&self.scratch.input_bf16), weight, .whole(out), null);
+    fn linear(self: *Engine, kernel: gemm.Kernel, m: u32, n: u32, k: u32, input: *metal.MetalBuf, weight: metal.BufferSlice, out: *metal.MetalBuf, flags: u32) !void {
+        try gemm.dispatch(self.ctx, kernel, .{ .M = m, .N = n, .K = k, .flags = flags }, .whole(input), weight, .whole(out), null);
     }
 
     fn norm(self: *Engine, first: u32, rows: u32, weight: metal.BufferSlice) void {
@@ -316,49 +330,41 @@ pub const Engine = struct {
         ctx.dispatchThreadgroups(self.kernels.norm, .{ rows, 1, 1 }, .{ thread_count, 1, 1 });
     }
 
-    fn pack(self: *Engine, source: *metal.MetalBuf, rows: u32, width: u32) void {
-        const ctx = self.ctx;
-        ctx.setBuf(source, 0, 0);
-        ctx.setBuf(&self.scratch.input_bf16, 0, 1);
-        ctx.setBytes(std.mem.asBytes(&width), 2);
-        ctx.dispatchThreadgroups(self.kernels.pack, .{ rows, 1, 1 }, .{ thread_count, 1, 1 });
-    }
-
-    fn attention(self: *Engine, stream: *common.KvStream, weight: Layer, layer: usize, first_row: u32, rows: u32) void {
+    fn attention(self: *Engine, streams: []const *common.KvStream, weight: Layer, layer: usize, rows: u32) void {
         const ctx = self.ctx;
         const s = &self.scratch;
-        const offset = layer * stream.capacity_rows * stream.rowBytes();
-        const partial_offset = first_row * partial_bytes;
-        const p: abi.AMYue2ArAttention = .{
-            .position = @intCast(stream.used_rows),
-            .first_row = first_row,
-            .splits = @intCast((stream.used_rows + split_rows) / split_rows),
-        };
+        var params: [3]abi.AMYue2ArAttention = undefined;
+        var splits: u32 = 0;
+        // Each stream can have a different position and cache capacity. Bind
+        // a valid cache in unused slots too, as required by Metal validation.
+        for (0..3) |i| {
+            const stream = streams[if (i < streams.len) i else 0];
+            const offset = layer * stream.capacity_rows * stream.rowBytes();
+            ctx.setBuf(&stream.k, offset, @intCast(5 + i));
+            ctx.setBuf(&stream.v, offset, @intCast(8 + i));
+            params[i] = .{
+                .position = @intCast(stream.used_rows),
+                .splits = @intCast((stream.used_rows + split_rows) / split_rows),
+                .partial_offset = @intCast(i * partial_bytes / @sizeOf(f32)),
+            };
+            splits = @max(splits, params[i].splits);
+        }
+        const branches: u32 = @intCast(streams.len);
         ctx.setBuf(&s.q, 0, 0);
         ctx.setBuf(&s.k, 0, 1);
         ctx.setBuf(&s.v, 0, 2);
         weight.q_norm.setOn(ctx, 3);
         weight.k_norm.setOn(ctx, 4);
-        ctx.setBuf(&stream.k, offset, 5);
-        ctx.setBuf(&stream.v, offset, 6);
-        ctx.setBytes(std.mem.asBytes(&p), 7);
-        ctx.setBuf(&s.q_rot, 0, 8);
-        ctx.dispatchThreadgroups(self.kernels.rope_cache, .{ q_heads + kv_heads, rows, 1 }, .{ 32, 1, 1 });
-
-        ctx.setBuf(&s.q_rot, 0, 0);
-        ctx.setBuf(&stream.k, offset, 1);
-        ctx.setBuf(&stream.v, offset, 2);
-        ctx.setBytes(std.mem.asBytes(&p), 4);
+        ctx.setBytes(std.mem.asBytes(&params), 11);
+        ctx.setBuf(&s.q_rot, 0, 12);
+        ctx.setBuf(&s.input_bf16, 0, 13);
+        ctx.dispatchThreadgroups(self.kernels.rope_cache, .{ q_heads + kv_heads, rows, branches }, .{ 32, 1, 1 });
         if (rows > 1) {
-            ctx.setBuf(&s.attention, 0, 3);
             ctx.dispatchThreadgroups(self.kernels.prefill_attention, .{ q_heads, rows, 1 }, .{ thread_count, 1, 1 });
         } else {
-            ctx.setBuf(&self.partial, partial_offset, 3);
-            ctx.dispatchThreadgroups(self.kernels.split_attention, .{ q_heads, p.splits, 1 }, .{ thread_count, 1, 1 });
-            ctx.setBuf(&self.partial, partial_offset, 0);
-            ctx.setBuf(&s.attention, 0, 1);
-            ctx.setBytes(std.mem.asBytes(&p), 2);
-            ctx.dispatchThreadgroups(self.kernels.merge_attention, .{ q_heads, 1, 1 }, .{ 32, 1, 1 });
+            ctx.setBuf(&self.partial, 0, 14);
+            ctx.dispatchThreadgroups(self.kernels.split_attention, .{ q_heads, splits, branches }, .{ thread_count, 1, 1 });
+            ctx.dispatchThreadgroups(self.kernels.merge_attention, .{ q_heads, 1, branches }, .{ 32, 1, 1 });
         }
     }
 };
@@ -502,6 +508,18 @@ pub const ArSession = struct {
         self.allocator.free(self.mixed);
         self.allocator.free(self.branch_logits);
         self.* = undefined;
+    }
+
+    pub fn residentBytes(self: *const ArSession) usize {
+        var bytes = self.cache.residentBytes() + self.options.style.len + self.options.lyrics.len +
+            (self.mixed.len + self.branch_logits.len) * @sizeOf(f32) +
+            self.sampler.storage.capacity * @sizeOf(sampling.Candidate) +
+            (self.score_tokens.capacity + self.music_tokens.capacity) * @sizeOf(u32);
+        for (self.prefixes) |prefix| if (prefix) |ids| {
+            bytes += ids.len * @sizeOf(u32);
+        };
+        if (self.score_text) |score| bytes += score.len;
+        return bytes;
     }
 
     pub fn cancel(self: *ArSession) void {

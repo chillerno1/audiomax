@@ -65,7 +65,17 @@ pub const ModelRegistry = struct {
         const target = &self.storage[0..self.count][index];
         if (!target.backend.describe().available) return error.ModelUnavailable;
         if (estimate.weight_bytes +| estimate.scratch_bytes > self.budget) return error.MemoryBudgetExceeded;
+        if (estimate.cached_peak_bytes != null and target.pins != 0) return error.ModelBusy;
+        var cached = false;
         while (true) {
+            // Only retain optional weights if the whole request fits alongside
+            // the other residents. Evict for the minimum working set only.
+            if (estimate.cached_peak_bytes) |peak| {
+                const other_bytes = self.bytes() - target.backend.residentBytes();
+                cached = other_bytes +| peak <= self.budget;
+                target.backend.vtable.setCacheEnabled.?(target.backend.ptr, cached);
+                if (cached) break;
+            }
             const extra = if (target.backend.isLoaded()) estimate.scratch_bytes else estimate.weight_bytes +| estimate.scratch_bytes;
             if (self.bytes() +| extra <= self.budget) break;
             if (!self.evict(index) and !self.evict(null)) return error.MemoryBudgetExceeded;
@@ -74,7 +84,7 @@ pub const ModelRegistry = struct {
         if (!was_loaded) {
             try target.backend.load(ctx);
             errdefer target.backend.unload();
-            if (self.bytes() +| estimate.scratch_bytes > self.budget) return error.MemoryBudgetExceeded;
+            if (!cached and self.bytes() +| estimate.scratch_bytes > self.budget) return error.MemoryBudgetExceeded;
         }
         self.clock += 1;
         target.last_use = self.clock;

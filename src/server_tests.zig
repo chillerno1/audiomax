@@ -558,6 +558,55 @@ test "live registry discovers all three models and reports missing YuE2 assets i
     try testing.expect(registry.storage[2].backend.describe().available);
 }
 
+test "live YuE2 reuses towers and returns to sequential execution under a smaller cap" {
+    const dir = weights.envYue2Dir() orelse return error.SkipZigTest;
+    const metal = try @import("metal.zig").MetalCtx.init(metallib);
+    defer metal.deinit();
+    const ctx: api.Context = .{ .allocator = allocator, .io = io, .metal = metal };
+    var model = try yue2.Backend.discover(allocator, io, "", dir);
+    model.cot = .off;
+    var registry: registry_mod.ModelRegistry = .{};
+    try registry.add(model.backend());
+    defer registry.unloadAll();
+    const request: api.Request = .{ .model = yue2.id, .prompt = "piano", .seed = 42, .options = .{ .seconds = 1, .steps = 1 } };
+    const estimate = try model.backend().estimate(request);
+    const cached = estimate.cached_peak_bytes.?;
+    const sequential = estimate.weight_bytes + estimate.scratch_bytes;
+    try testing.expect(cached > sequential);
+    if (metal.workingSetSize() < cached) return error.SkipZigTest;
+
+    var idle: u64 = 0;
+    var pcm_hash: u64 = 0;
+    for ([_]u64{ cached, cached, sequential }, 0..) |cap, run| {
+        registry.configureBudget(metal.workingSetSize(), cap);
+        const backend = try registry.acquire(0, ctx, estimate);
+        defer registry.release(0);
+        if (run == 1) try testing.expectEqual(idle, backend.residentBytes());
+        if (run == 2) try testing.expect(backend.residentBytes() <= estimate.weight_bytes);
+        const job = try backend.startJob(ctx, request);
+        defer job.deinit();
+        while (true) switch (try job.advance(ctx)) {
+            .working => try testing.expect(registry.bytes() <= cap),
+            .cancelled => return error.UnexpectedCancellation,
+            .completed => |artifact| {
+                defer allocator.free(artifact.wav);
+                const hash = std.hash.Wyhash.hash(0, artifact.wav);
+                if (run == 0) pcm_hash = hash else try testing.expectEqual(pcm_hash, hash);
+                try testing.expectEqual(run == 1, artifact.timings.tower_load_ms == 0);
+                break;
+            },
+        };
+        if (run == 0) {
+            idle = registry.bytes();
+            try testing.expect(idle > sequential);
+        } else if (run == 1) {
+            try testing.expectEqual(idle, registry.bytes());
+        } else try testing.expect(registry.bytes() <= estimate.weight_bytes);
+    }
+    registry.unloadAll();
+    try testing.expectEqual(0, registry.bytes());
+}
+
 test "live HTTP YuE2 renders, cancels and shares the working-set budget with both SA3 models" {
     const dir = weights.envModelsDir() orelse return error.SkipZigTest;
     const yue2_dir = weights.envYue2Dir() orelse return error.SkipZigTest;

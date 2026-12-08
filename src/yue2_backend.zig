@@ -1,4 +1,4 @@
-//! Resumable YuE2 generation with one heavy tower resident at a time.
+//! Resumable YuE2 generation with budget-aware tower residency.
 const std = @import("std");
 const api = @import("backend.zig");
 const gguf = @import("gguf.zig");
@@ -43,9 +43,28 @@ const Resident = struct {
     backbone: gguf.GgufFile,
     tokenizer: prompt.Tokenizer,
 
+    ar_engine: ?*ar.Engine = null,
+    flow_engine: ?*flow.Engine = null,
+    vae_engine: ?vae.Engine = null,
+
+    fn releaseTower(self: *Resident, comptime name: []const u8) void {
+        if (@field(self, name)) |*engine| engine.*.deinit();
+        @field(self, name) = null;
+    }
+
+    fn releaseTowers(self: *Resident) void {
+        self.releaseTower("ar_engine");
+        self.releaseTower("flow_engine");
+        self.releaseTower("vae_engine");
+    }
+
     fn bytes(self: *const Resident) u64 {
         // Includes the mapped tokenizer metadata and a rounded hash table footprint.
-        return self.backbone.data_start + self.tokenizer.tokens.len * @sizeOf([]const u8) +
+        var towers: u64 = 0;
+        if (self.ar_engine) |engine| towers += engine.residentBytes();
+        if (self.flow_engine) |engine| towers += engine.residentBytes();
+        if (self.vae_engine) |*engine| towers += engine.residentBytes();
+        return towers + self.backbone.data_start + self.tokenizer.tokens.len * @sizeOf([]const u8) +
             16 * @as(u64, self.tokenizer.merges.capacity());
     }
 };
@@ -57,6 +76,7 @@ pub const Backend = struct {
     missing_count: usize = 0,
     loaded: ?Resident = null,
     active: ?*Job = null,
+    cache_enabled: bool = true,
 
     pub fn discover(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8, yue2_dir: []const u8) !Backend {
         if (yue2_dir.len != 0) return probe(allocator, io, .{ .dir = yue2_dir });
@@ -90,6 +110,7 @@ pub const Backend = struct {
             .load = load,
             .isLoaded = isLoaded,
             .residentBytes = residentBytes,
+            .setCacheEnabled = setCacheEnabled,
             .unload = unload,
             .startJob = startJob,
         } };
@@ -148,11 +169,19 @@ pub const Backend = struct {
         return idle + if (self.active) |job| job.bytes() else 0;
     }
 
+    fn setCacheEnabled(ptr: *anyopaque, enabled: bool) void {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        std.debug.assert(self.active == null);
+        self.cache_enabled = enabled;
+        if (!enabled) if (self.loaded) |*resident| resident.releaseTowers();
+    }
+
     fn unload(ptr: *anyopaque) void {
         const self: *Backend = @ptrCast(@alignCast(ptr));
         if (self.active) |job| Job.cancel(job);
         if (self.loaded) |*resident| {
             const allocator = resident.backbone.allocator;
+            resident.releaseTowers();
             resident.tokenizer.deinit();
             resident.backbone.deinit();
             for (resident.paths) |path| allocator.free(path);
@@ -169,9 +198,12 @@ pub const Backend = struct {
         if (request.seed == null) ctx.io.random(std.mem.asBytes(&seed));
 
         const resources = try options.resources();
+        const keep_towers = self.cache_enabled and resources.cached_peak_bytes.? <= ctx.metal.workingSetSize();
+        if (!keep_towers) self.loaded.?.releaseTowers();
         const job = try ctx.allocator.create(Job);
         job.* = .{
             .owner = self,
+            .keep_towers = keep_towers,
             .ctx = ctx,
             .options = options,
             .total_units = resources.estimated_units,
@@ -226,13 +258,16 @@ const Options = struct {
 
         // Rounded tower sizes for the validated checkpoint schemas. AR scratch
         // includes overlapping prefill buffers during growth. Flow retains C.
-        const ar_peak = (5120 << 20) + (64 << 20) + kv_row_bytes * @max(score_rows, branches * music_rows);
-        const flow_peak = (3700 << 20) + kv_row_bytes * music_rows + (tokens + 2) * (80 << 10);
+        const ar_weights: u64 = 5120 << 20;
+        const flow_weights: u64 = 3700 << 20;
+        const vae_weights: u64 = 800 << 20;
+        const ar_peak = ar_weights + (64 << 20) + kv_row_bytes * @max(score_rows, branches * music_rows);
+        const flow_peak = flow_weights + kv_row_bytes * music_rows + (tokens + 2) * (80 << 10);
         const frames = try vae.audioFrames(tokens);
         const tile_rows: usize = @min(tokens, vae.default_core + 2 * common.VaeConfig.checkpoint.halo_frames);
         // Both activations, bounded column workspace, latent copy, planar PCM
         // and the encoded WAV while the decoder session is still alive.
-        const vae_peak = (800 << 20) + tile_rows * common.vae_hop_samples * 64 * 2 * @sizeOf(f32) +
+        const vae_peak = vae_weights + tile_rows * common.vae_hop_samples * 64 * 2 * @sizeOf(f32) +
             (80 << 20) + tokens * common.latent_channels * @sizeOf(f32) +
             frames * vae.channels * (@sizeOf(f32) + @sizeOf(i16)) + 44;
 
@@ -241,10 +276,12 @@ const Options = struct {
         const music_units = branches * (std.math.divCeil(usize, prefix_rows, ar.prefill_chunk_rows) catch unreachable) + tokens + 1;
         const tiles = std.math.divCeil(usize, tokens, vae.default_core) catch unreachable;
         return .{
-            // The registry discounts already-resident weights on subsequent
-            // jobs. Charge the temporary towers to the per-job working set.
+            // Minimum admission uses one tower at a time. The optional peak
+            // includes all towers plus the largest per-stage working set.
             .weight_bytes = tokenizer_budget,
             .scratch_bytes = @max(ar_peak, flow_peak, vae_peak),
+            .cached_peak_bytes = tokenizer_budget + ar_weights + flow_weights + vae_weights +
+                @max(ar_peak - ar_weights, flow_peak - flow_weights, vae_peak - vae_weights),
             .estimated_units = score_units + music_units + self.steps + tiles + 1,
         };
     }
@@ -261,16 +298,14 @@ const Options = struct {
 
 const Job = struct {
     owner: *Backend,
+    keep_towers: bool,
     ctx: api.Context,
     options: Options,
     stage: enum { score, music, flow, vae, wav, terminal } = .score,
-    ar_engine: ?*ar.Engine = null,
     ar_session: ?ar.ArSession = null,
     sealed: ?ar.Sealed = null,
-    flow_engine: ?*flow.Engine = null,
     flow_session: ?flow.FlowSession = null,
     latents: ?[]f32 = null,
-    vae_engine: ?vae.Engine = null,
     vae_session: ?vae.VaeSession = null,
     completed_units: u64 = 0,
     total_units: u64,
@@ -309,7 +344,7 @@ const Job = struct {
     }
 
     fn initAr(self: *Job, cot: Cot) !ar.ArSession {
-        return .init(self.ctx.allocator, self.ar_engine.?, .{
+        return .init(self.ctx.allocator, self.owner.loaded.?.ar_engine.?, .{
             .style = self.options.style,
             .lyrics = self.options.lyrics,
             .cot = cot,
@@ -322,9 +357,13 @@ const Job = struct {
     }
 
     fn advanceAr(self: *Job) !void {
-        if (self.ar_engine == null) {
+        if (self.ar_session == null) {
             const resident = &self.owner.loaded.?;
-            self.ar_engine = try ar.Engine.initWithTokenizer(self.ctx.allocator, self.ctx.metal, resident.paths[0], &resident.tokenizer);
+            if (resident.ar_engine == null) {
+                const start: std.Io.Clock.Timestamp = .now(self.ctx.io, .awake);
+                resident.ar_engine = try ar.Engine.initWithTokenizer(self.ctx.allocator, self.ctx.metal, resident.paths[0], &resident.tokenizer);
+                self.timings.tower_load_ms += api.elapsedMs(start, self.ctx.io);
+            }
             self.ar_session = self.initAr(self.options.cot) catch |err| {
                 if (err != error.ArContextFull or self.options.cot == .off) return err;
                 return self.startWithoutScore();
@@ -332,7 +371,7 @@ const Job = struct {
             return;
         }
 
-        const engine = self.ar_engine.?;
+        const engine = self.owner.loaded.?.ar_engine.?;
         const session = &self.ar_session.?;
         const before_gpu = engine.gpu_ms;
         const before_forwards = engine.forwards;
@@ -370,8 +409,13 @@ const Job = struct {
 
     fn advanceFlow(self: *Job) !void {
         if (self.flow_session == null) {
-            self.flow_engine = try flow.Engine.init(self.ctx.allocator, self.ctx.metal, self.owner.loaded.?.paths[0]);
-            self.flow_session = try .init(self.flow_engine.?, &self.sealed.?.stream, .{
+            const resident = &self.owner.loaded.?;
+            if (resident.flow_engine == null) {
+                const start: std.Io.Clock.Timestamp = .now(self.ctx.io, .awake);
+                resident.flow_engine = try flow.Engine.init(self.ctx.allocator, self.ctx.metal, resident.paths[0]);
+                self.timings.tower_load_ms += api.elapsedMs(start, self.ctx.io);
+            }
+            self.flow_session = try .init(resident.flow_engine.?, &self.sealed.?.stream, .{
                 .frames = self.sealed.?.tokens.len,
                 .steps = self.options.steps,
                 .seed = self.timings.seed,
@@ -393,8 +437,13 @@ const Job = struct {
 
     fn advanceVae(self: *Job) !void {
         if (self.vae_session == null) {
-            self.vae_engine = try vae.Engine.init(self.ctx.allocator, self.ctx.metal, self.owner.loaded.?.paths[1]);
-            self.vae_session = try .init(&self.vae_engine.?, self.latents.?, .{});
+            const resident = &self.owner.loaded.?;
+            if (resident.vae_engine == null) {
+                const start: std.Io.Clock.Timestamp = .now(self.ctx.io, .awake);
+                resident.vae_engine = try vae.Engine.init(self.ctx.allocator, self.ctx.metal, resident.paths[1]);
+                self.timings.tower_load_ms += api.elapsedMs(start, self.ctx.io);
+            }
+            self.vae_session = try .init(&resident.vae_engine.?, self.latents.?, .{});
             return;
         }
         const session = &self.vae_session.?;
@@ -432,30 +481,24 @@ const Job = struct {
 
     fn bytes(self: *const Job) u64 {
         var total: u64 = 0;
-        if (self.ar_engine) |engine| total += engine.residentBytes();
-        if (self.ar_session) |*session| total += session.cache.residentBytes();
-        if (self.sealed) |*sealed| total += sealed.stream.residentBytes();
-        if (self.flow_engine) |engine| total += engine.residentBytes();
+        if (self.ar_session) |*session| total += session.residentBytes();
+        if (self.sealed) |*sealed| total += sealed.stream.residentBytes() + sealed.tokens.len * @sizeOf(u32);
         if (self.flow_session) |*session| total += session.scratchBytes();
         if (self.latents) |latent| total += latent.len * @sizeOf(f32);
-        if (self.vae_session) |*session| total += session.residentBytes() else if (self.vae_engine) |*engine| {
-            total += engine.residentBytes();
-        }
+        if (self.vae_session) |*session| total += session.scratchBytes() + session.output.len * @sizeOf(f32);
         return total;
     }
 
     fn releaseAr(self: *Job) void {
         if (self.ar_session) |*session| session.deinit();
         self.ar_session = null;
-        if (self.ar_engine) |engine| engine.deinit();
-        self.ar_engine = null;
+        if (!self.keep_towers) self.owner.loaded.?.releaseTower("ar_engine");
     }
 
     fn releaseFlow(self: *Job) void {
         if (self.flow_session) |*session| session.deinit();
         self.flow_session = null;
-        if (self.flow_engine) |engine| engine.deinit();
-        self.flow_engine = null;
+        if (!self.keep_towers) self.owner.loaded.?.releaseTower("flow_engine");
         if (self.sealed) |*sealed| sealed.deinit();
         self.sealed = null;
     }
@@ -464,10 +507,9 @@ const Job = struct {
         self.releaseAr();
         self.releaseFlow();
         if (self.vae_session) |*session| session.deinit();
-        if (self.vae_engine) |*engine| engine.deinit();
+        if (!self.keep_towers) self.owner.loaded.?.releaseTower("vae_engine");
         if (self.latents) |latent| self.ctx.allocator.free(latent);
         self.vae_session = null;
-        self.vae_engine = null;
         self.latents = null;
         self.owner.active = null;
         self.stage = .terminal;

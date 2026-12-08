@@ -104,12 +104,20 @@ pub const Sampler = struct {
         const len = r.hi - r.lo + @as(u32, @intFromBool(step >= settings.min_tokens));
         try self.storage.resize(self.allocator, len);
         const scores = self.storage.items;
+        // Scale the dense vocabulary in one pass. Recompute the small number
+        // of penalized entries below from their original, unscaled logits.
+        const divisor = if (settings.temperature == 0) 1 else settings.temperature;
+        var max_magnitude: u32 = 0;
         for (scores[0 .. r.hi - r.lo], r.lo..r.hi) |*candidate, id| {
-            candidate.* = .{ .id = @intCast(id), .score = logits[id - start] };
+            const raw = logits[id - start];
+            max_magnitude = @max(max_magnitude, @as(u32, @bitCast(raw)) & 0x7fffffff);
+            candidate.* = .{ .id = @intCast(id), .score = raw / divisor };
         }
-        if (step >= settings.min_tokens) scores[len - 1] = .{ .id = r.eos, .score = logits[r.eos - start] };
-        for (scores) |candidate| {
-            if (!std.math.isFinite(candidate.score)) return error.NonfiniteArLogit;
+        if (max_magnitude >= 0x7f800000) return error.NonfiniteArLogit;
+        if (step >= settings.min_tokens) {
+            const raw = logits[r.eos - start];
+            if (!std.math.isFinite(raw)) return error.NonfiniteArLogit;
+            scores[len - 1] = .{ .id = r.eos, .score = raw / divisor };
         }
 
         if (settings.repetition_penalty != 1) {
@@ -118,8 +126,9 @@ pub const Sampler = struct {
                 if (id < r.lo or id >= r.hi or std.mem.indexOfScalar(u32, tail[0..i], id) != null) continue;
                 const count = 1 + std.mem.countScalar(u32, tail[i + 1 ..], id);
                 const alpha = self.pow(settings.repetition_penalty, @floatFromInt(count));
-                const score = &scores[id - r.lo].score;
-                score.* = if (score.* < 0) score.* * alpha else score.* / alpha;
+                const raw = logits[id - start];
+                const penalized = if (raw < 0) raw * alpha else raw / alpha;
+                scores[id - r.lo].score = penalized / divisor;
             }
         }
         if (settings.temperature == 0) {
@@ -129,9 +138,6 @@ pub const Sampler = struct {
             }
             scores[0] = scores[best];
             return scores[0..1];
-        }
-        if (settings.temperature != 1) {
-            for (scores) |*candidate| candidate.score /= settings.temperature;
         }
 
         const kept = scores[0..am_yue2_sampling_order(scores.ptr, scores.len, @min(settings.top_k, scores.len))];
