@@ -7,26 +7,35 @@ const JobRunner = @import("job_runner.zig").JobRunner;
 const MetalCtx = @import("metal.zig").MetalCtx;
 const Precision = @import("same_l.zig").Precision;
 const server = @import("server.zig");
+const yue2 = @import("yue2_backend.zig");
 
 const Command = enum { info, generate, verify, bench, serve };
 
 const help =
     \\Usage: audiomax <info|generate|verify|bench|serve> [options]
-    \\  info       [--models-dir DIR]
-    \\  generate   --models-dir DIR --prompt TEXT -o OUT.wav [--model MODEL_ID]
-    \\             [--negative-prompt TEXT] [--seconds 30] [--steps 8]
-    \\             [--cfg 1.0] [--apg 1.0] [--seed N] [--sigma-max 1.0]
+    \\  info       [--models-dir DIR] [--yue2-dir DIR]
+    \\  generate   [--models-dir DIR] [--yue2-dir DIR] --prompt TEXT -o OUT.wav [--model MODEL_ID]
+    \\             [--negative-prompt TEXT] [--seconds S] [--steps N]
+    \\             [--cfg F] [--apg F] [--seed N] [--sigma-max F]
+    \\             [--lyrics TEXT] [--dual-cfg-audio F --dual-cfg-lyrics F] [--cot full|melody|off]
     \\             [--init-audio IN.wav --init-noise-level 0.65]
     \\             [--inpaint-audio IN.wav --inpaint-start S --inpaint-end E]
     \\  verify     --models-dir DIR [--golden-dir DIR]
     \\  bench      --models-dir DIR [--runs 5] [--ledger FILE.jsonl]
-    \\  serve      --models-dir DIR [--host 127.0.0.1] [--port 8082] [--memory-cap-mib N]
+    \\  serve      [--models-dir DIR] [--yue2-dir DIR] [--host 127.0.0.1] [--port 8082] [--memory-cap-mib N]
+    \\  Directories can also be set with AUDIOMAX_MODELS_DIR and AUDIOMAX_YUE2_DIR.
+    \\  generate defaults to stable-audio-3-medium. Run info for model defaults.
     \\  generate, verify, bench, serve accept --codec-precision fp32|fast (default fp32).
     \\
 ;
 
 const Flag = enum {
     @"models-dir",
+    @"yue2-dir",
+    lyrics,
+    cot,
+    @"dual-cfg-audio",
+    @"dual-cfg-lyrics",
     prompt,
     model,
     @"negative-prompt",
@@ -53,6 +62,7 @@ const Flag = enum {
     fn allowed(self: Flag, command: Command) bool {
         return switch (self) {
             .@"models-dir" => true,
+            .@"yue2-dir" => command == .info or command == .generate or command == .serve,
             .@"codec-precision" => command != .info,
             .@"golden-dir" => command == .verify,
             .runs, .ledger => command == .bench,
@@ -122,12 +132,14 @@ fn execute(init: std.process.Init) !void {
         return error.InvalidCodecPrecision;
     };
     const dir = params.get(.@"models-dir") orelse models.envModelsDir() orelse "";
-    if (dir.len == 0 and command != .info) return error.MissingModelsDirectory;
+    const yue2_dir = params.get(.@"yue2-dir") orelse models.envYue2Dir() orelse "";
+    if (dir.len == 0 and (command == .bench or command == .verify)) return error.MissingModelsDirectory;
+    if (dir.len == 0 and yue2_dir.len == 0 and command != .info) return error.MissingModelsDirectory;
     const exe_dir = try std.process.executableDirPathAlloc(io, init.arena.allocator());
     const path = try std.fs.path.joinZ(init.arena.allocator(), &.{ exe_dir, "audiomax.metallib" });
     var registry: registry_mod.ModelRegistry = .{};
     var bundles: registry_mod.Bundles = .{};
-    try bundles.discover(&registry, allocator, io, dir, precision);
+    try bundles.discover(&registry, allocator, io, .{ .models_dir = dir, .yue2_dir = yue2_dir, .precision = precision });
 
     if (command == .serve) {
         const cap_mib = try params.int(u64, .@"memory-cap-mib");
@@ -145,6 +157,10 @@ fn execute(init: std.process.Init) !void {
     }
     const model = params.get(.model) orelse api.default_model;
     const backend = registry.storage[registry.find(model) orelse return error.UnknownModel].backend;
+    if (params.get(.cot)) |cot| {
+        if (!std.mem.eql(u8, model, yue2.id)) return error.UnsupportedCot;
+        bundles.storage[2].cot = std.meta.stringToEnum(yue2.Cot, cot) orelse return error.InvalidCot;
+    }
     const metal = try MetalCtx.init(path);
     defer metal.deinit();
     if (command == .info) {
@@ -179,11 +195,16 @@ fn generate(ctx: api.Context, backend: api.AudioBackend, args: Args, out: *std.I
     defer if (init_audio) |data| ctx.allocator.free(data);
     const inpaint_audio = if (args.get(.@"inpaint-audio")) |p| try cwd.readFileAlloc(ctx.io, p, ctx.allocator, limit) else null;
     defer if (inpaint_audio) |data| ctx.allocator.free(data);
+    const dual_audio = try args.float(f32, .@"dual-cfg-audio");
+    const dual_lyrics = try args.float(f32, .@"dual-cfg-lyrics");
+    if ((dual_audio == null) != (dual_lyrics == null)) return error.IncompleteDualCfg;
     const request: api.Request = .{
         .model = backend.describe().id,
         .prompt = prompt,
         .seed = try args.int(u64, .seed),
         .options = .{
+            .lyrics = args.get(.lyrics),
+            .dual_cfg = if (dual_audio) |audio| .{ .audio = audio, .lyrics = dual_lyrics.? } else null,
             .negative_prompt = args.get(.@"negative-prompt"),
             .seconds = try args.float(f64, .seconds),
             .steps = try args.int(u32, .steps),

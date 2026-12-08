@@ -110,6 +110,8 @@ pub const ResourceEstimate = struct {
 };
 
 pub const Timings = struct {
+    score_ms: f64 = 0,
+    music_ms: f64 = 0,
     t5_ms: f64 = 0,
     encode_ms: f64 = 0,
     prep_ms: f64 = 0,

@@ -65,7 +65,7 @@ fn compare(label: []const u8, actual: anytype, expected: anytype, minimum: f64) 
 test "Small-Music discovers three components and preserves Medium's registry position" {
     var registry: registry_mod.ModelRegistry = .{};
     var bundles: registry_mod.Bundles = .{};
-    try bundles.discover(&registry, allocator, io, "", .fp32);
+    try bundles.discover(&registry, allocator, io, .{});
     try std.testing.expectEqual(@as(?usize, 0), registry.find(api.default_model));
     try std.testing.expectEqual(@as(?usize, 1), registry.find(small.id));
     const backend = registry.storage[1].backend;
@@ -239,7 +239,7 @@ test "Small-Music registry residency and cancellation permit a subsequent job" {
     defer ctx.metal.deinit();
     var registry: registry_mod.ModelRegistry = .{};
     var bundles: registry_mod.Bundles = .{};
-    try bundles.discover(&registry, allocator, io, dir, .mlx_gpu_fixture);
+    try bundles.discover(&registry, allocator, io, .{ .models_dir = dir, .precision = .mlx_gpu_fixture });
     defer registry.unloadAll();
     const index = registry.find(small.id).?;
     const candidate = registry.storage[index].backend;

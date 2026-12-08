@@ -141,6 +141,7 @@ pub const Engine = struct {
     ctx: metal.MetalCtx,
     weights: gguf.GgufWeightBundle,
     tokenizer: prompt.Tokenizer,
+    owns_tokenizer: bool,
     layers: [config.num_hidden_layers]Layer,
     embed_weight: metal.BufferSlice,
     norm_weight: metal.BufferSlice,
@@ -154,8 +155,15 @@ pub const Engine = struct {
     logits: metal.MetalBuf,
     scratch: Scratch,
     last_gpu_ms: f64 = 0,
+    gpu_ms: f64 = 0,
+    forwards: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, ctx: metal.MetalCtx, path: []const u8) !*Engine {
+        return initWithTokenizer(allocator, ctx, path, null);
+    }
+
+    /// The caller keeps the tokenizer and its backing GGUF alive.
+    pub fn initWithTokenizer(allocator: std.mem.Allocator, ctx: metal.MetalCtx, path: []const u8, tokenizer: ?*const prompt.Tokenizer) !*Engine {
         const self = try allocator.create(Engine);
         errdefer allocator.destroy(self);
         self.allocator = allocator;
@@ -163,8 +171,9 @@ pub const Engine = struct {
         self.weights = try gguf.GgufWeightBundle.open(allocator, path);
         errdefer self.weights.deinit();
         try common.validateBackbone(&self.weights.file, try common.YuE2Config.parse(allocator, &self.weights.file));
-        self.tokenizer = try prompt.Tokenizer.init(allocator, &self.weights.file);
-        errdefer self.tokenizer.deinit();
+        self.owns_tokenizer = tokenizer == null;
+        self.tokenizer = if (tokenizer) |borrowed| borrowed.* else try prompt.Tokenizer.init(allocator, &self.weights.file);
+        errdefer if (self.owns_tokenizer) self.tokenizer.deinit();
         try self.weights.upload(ctx, common.arWeight);
         const arena = &self.weights.arena.?;
         self.embed_weight = arena.getSlice("model.embed_tokens.weight").?;
@@ -182,6 +191,8 @@ pub const Engine = struct {
         errdefer self.logits.deinit();
         self.scratch = try .init(ctx, 3);
         self.last_gpu_ms = 0;
+        self.gpu_ms = 0;
+        self.forwards = 0;
         return self;
     }
 
@@ -189,9 +200,15 @@ pub const Engine = struct {
         self.scratch.deinit();
         self.logits.deinit();
         self.partial.deinit();
-        self.tokenizer.deinit();
+        if (self.owns_tokenizer) self.tokenizer.deinit();
         self.weights.deinit();
         self.allocator.destroy(self);
+    }
+
+    pub fn residentBytes(self: *const Engine) usize {
+        var bytes = self.weights.arena.?.buffer.len() + self.logits.len() + self.partial.len();
+        inline for (comptime std.meta.fieldNames(Scratch)[1..]) |field| bytes += @field(self.scratch, field).len();
+        return bytes;
     }
 
     pub fn initStream(self: *Engine, capacity_rows: usize) !common.KvStream {
@@ -281,6 +298,8 @@ pub const Engine = struct {
             output_len = @as(usize, output_rows) * w.len();
         }
         self.last_gpu_ms = try ctx.commitWait();
+        self.gpu_ms += self.last_gpu_ms;
+        self.forwards += 1;
         for (streams) |stream| stream.used_rows += advance;
         return self.logits.asSlice(f32)[0..output_len];
     }
@@ -553,6 +572,7 @@ pub const ArSession = struct {
         }
         self.prefix_rows = self.prefixes[0].?.len;
         const cap = try musicTokenCap(options.seconds, self.prefix_rows);
+        if (cap == 0) return error.ArContextFull;
         self.options.music_sampling.max_tokens = @min(options.music_sampling.max_tokens, cap);
         self.options.music_sampling.min_tokens = @min(options.music_sampling.min_tokens, self.options.music_sampling.max_tokens);
         try self.music_tokens.ensureTotalCapacity(self.allocator, self.options.music_sampling.max_tokens);

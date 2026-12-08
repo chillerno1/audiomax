@@ -321,7 +321,7 @@ pub const FlowSession = struct {
         errdefer ctx.discard();
         ctx.setBuf(&scratch.positions, 0, 0);
         ctx.dispatchThreadgroups(engine.kernels.positions, .{ @intCast(rows), 1, 1 }, threads);
-        _ = try ctx.commitWait();
+        const gpu_ms = try ctx.commitWait();
         return .{
             .engine = engine,
             .ar_kv = ar_kv,
@@ -330,6 +330,7 @@ pub const FlowSession = struct {
             .frames = options.frames,
             .steps = options.steps,
             .solver = options.solver,
+            .last_gpu_ms = gpu_ms,
         };
     }
 

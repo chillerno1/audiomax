@@ -2,6 +2,9 @@ const std = @import("std");
 const testing = std.testing;
 const api = @import("backend.zig");
 const wav = @import("wav.zig");
+const weights = @import("model_weights.zig");
+const yue2 = @import("yue2_backend.zig");
+const yue2_common = @import("yue2/common.zig");
 const registry_mod = @import("registry.zig");
 const jobs = @import("job_runner.zig");
 const server = @import("server.zig");
@@ -182,7 +185,7 @@ fn exchange(listener: *net.Server, runner: *jobs.JobRunner, method: []const u8, 
     defer client.close();
     var buf: [4096]u8 = undefined;
     var reader = client.stream.reader(io, &buf);
-    return .{ .bytes = try reader.interface.allocRemaining(allocator, .limited(1 << 20)) };
+    return .{ .bytes = try reader.interface.allocRemaining(allocator, .limited(4 << 20)) };
 }
 
 fn check(reply: Reply, status: []const u8, needle: []const u8) !void {
@@ -284,7 +287,7 @@ test "HTTP jobs serve diffusion and autoregressive backends with SSE, cancellati
         }
         try testing.expect(has_event_stream);
         diffusion.stream_gate.set(io);
-        const body = try reader.interface.allocRemaining(allocator, .limited(1 << 20));
+        const body = try reader.interface.allocRemaining(allocator, .limited(4 << 20));
         defer allocator.free(body);
         try testing.expect(std.mem.find(u8, body, "event: progress") != null);
         try testing.expect(std.mem.find(u8, body, "event: completed") != null);
@@ -367,7 +370,7 @@ test "HTTP jobs serve diffusion and autoregressive backends with SSE, cancellati
     }
 }
 
-test "HTTP accepts large base64 WAV requests and enforces the 64 MiB body limit" {
+test "HTTP caps JSON bodies at 96 MiB and decoded WAVs at 64 MiB" {
     var diffusion: Mock = .{};
     var registry: registry_mod.ModelRegistry = .{};
     try registry.add(diffusion.backend());
@@ -378,26 +381,34 @@ test "HTTP accepts large base64 WAV requests and enforces the 64 MiB body limit"
     const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try loopback.listen(io, .{});
     defer listener.deinit(io);
-    const samples = try allocator.alloc(f32, 1 << 20);
-    defer allocator.free(samples);
-    @memset(samples, 0.3);
-    const audio = try wav.encodeWavBytes(allocator, samples, .{});
-    defer allocator.free(audio);
     const encoder = std.base64.standard.Encoder;
     const prefix = "{\"prompt\":\"music\",\"init_audio_b64\":\"";
     const suffix = "\"}";
-    const encoded_len = encoder.calcSize(audio.len);
-    const body = try allocator.alloc(u8, api.max_audio_bytes);
+    const valid_wav_size = (49 << 20) + 8; // Complete stereo frames and base64 triples.
+    const oversized_wav_size = 66 << 20;
+    const encoded_len = encoder.calcSize(valid_wav_size);
+    const body = try allocator.alloc(u8, prefix.len + encoder.calcSize(oversized_wav_size) + suffix.len);
     defer allocator.free(body);
     @memcpy(body[0..prefix.len], prefix);
-    _ = encoder.encode(body[prefix.len..][0..encoded_len], audio);
+    @memset(body[prefix.len..], 'A'); // Zero PCM.
+    const wav_header = try wav.encodeWavBytes(allocator, &.{ 0, 0 }, .{});
+    defer allocator.free(wav_header);
+    std.mem.writeInt(u32, wav_header[4..8], valid_wav_size - 8, .little);
+    std.mem.writeInt(u32, wav_header[40..44], valid_wav_size - 44, .little);
+    _ = encoder.encode(body[prefix.len..][0..encoder.calcSize(wav_header.len)], wav_header);
     const end = prefix.len + encoded_len;
     @memcpy(body[end..][0..suffix.len], suffix);
-    @memset(body[end + suffix.len ..], ' ');
     {
-        const reply = try exchange(&listener, &runner, "POST", "/v1/audio/generate", body, "Accept: audio/wav\r\n");
+        const reply = try exchange(&listener, &runner, "POST", "/v1/audio/generate", body[0 .. end + suffix.len], "Accept: audio/wav\r\n");
         defer reply.deinit();
         try checkWav(reply, 44100, api.default_model);
+    }
+    {
+        @memset(body[end..][0..suffix.len], 'A');
+        @memcpy(body[body.len - suffix.len ..], suffix);
+        const reply = try post(&listener, &runner, body);
+        defer reply.deinit();
+        try check(reply, "HTTP/1.1 400", "AudioTooLong");
     }
     {
         const data = "{\"prompt\":\"chunked\"}";
@@ -408,8 +419,241 @@ test "HTTP accepts large base64 WAV requests and enforces the 64 MiB body limit"
         try checkWav(reply, 44100, api.default_model);
     }
     {
-        const reply = try exchange(&listener, &runner, "POST", "/v1/audio/generate", "", "Content-Length: 67108865\r\nExpect: 100-continue\r\n");
+        const reply = try exchange(&listener, &runner, "POST", "/v1/audio/generate", "", "Content-Length: 100663297\r\nExpect: 100-continue\r\n");
         defer reply.deinit();
         try check(reply, "HTTP/1.1 413", "RequestBodyTooLarge");
     }
+    {
+        const length = (96 << 20) + 1;
+        const end_chunk = "\r\n0\r\n\r\n";
+        var header: [32]u8 = undefined;
+        const start_chunk = try std.fmt.bufPrint(&header, "{x}\r\n", .{length});
+        const chunked = try allocator.alloc(u8, start_chunk.len + length + end_chunk.len);
+        defer allocator.free(chunked);
+        @memcpy(chunked[0..start_chunk.len], start_chunk);
+        @memset(chunked[start_chunk.len..][0..length], ' ');
+        @memcpy(chunked[chunked.len - end_chunk.len ..], end_chunk);
+        const reply = try exchange(&listener, &runner, "POST", "/v1/audio/generate", chunked, "Transfer-Encoding: chunked\r\n");
+        defer reply.deinit();
+        try check(reply, "HTTP/1.1 413", "RequestBodyTooLarge");
+    }
+}
+
+test "YuE2 discovery probes nested and direct directories and validates component file types" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer allocator.free(root);
+    var nested = try tmp.dir.createDirPathOpen(io, "YuE2-RS-FTW-4.6B", .{});
+    defer nested.close(io);
+
+    try nested.writeFile(io, .{ .sub_path = yue2_common.backbone_file, .data = "fixture" });
+    try nested.writeFile(io, .{ .sub_path = yue2_common.vae_file, .data = "" });
+    var probe = try yue2.Backend.discover(allocator, io, root, "");
+    try testing.expect(!probe.backend().describe().available);
+    try testing.expectEqual(@as(usize, 1), probe.backend().describe().missing_components.len);
+    try testing.expectEqualStrings(yue2_common.vae_file, probe.backend().describe().missing_components[0]);
+
+    try nested.writeFile(io, .{ .sub_path = yue2_common.vae_file, .data = "fixture" });
+    probe = try yue2.Backend.discover(allocator, io, root, "");
+    try testing.expect(probe.backend().describe().available);
+    const direct = try std.fs.path.join(allocator, &.{ root, "YuE2-RS-FTW-4.6B" });
+    defer allocator.free(direct);
+    probe = try yue2.Backend.discover(allocator, io, direct, "");
+    try testing.expect(probe.backend().describe().available);
+
+    try tmp.dir.createDir(io, yue2_common.backbone_file, .default_dir);
+    probe = try yue2.Backend.discover(allocator, io, root, root);
+    const descriptor = probe.backend().describe();
+    try testing.expect(!descriptor.available);
+    try testing.expectEqual(@as(usize, 2), descriptor.missing_components.len);
+    try testing.expectEqualStrings(yue2_common.backbone_file, descriptor.missing_components[0]);
+    try testing.expectEqualStrings(yue2_common.vae_file, descriptor.missing_components[1]);
+}
+
+test "YuE2 estimates validate request limits and account for text and guidance" {
+    var model = try yue2.Backend.discover(allocator, io, "", "");
+    const backend = model.backend();
+    var request: api.Request = .{ .model = yue2.id, .prompt = "Instrumental piano" };
+    const base = try backend.estimate(request);
+    model.cot = .off;
+    const without_score = try backend.estimate(request);
+    try testing.expect(without_score.estimated_units < base.estimated_units);
+    try testing.expect(without_score.scratch_bytes < base.scratch_bytes);
+    model.cot = .full;
+    request.options.lyrics = "";
+    try testing.expectEqual(base, try backend.estimate(request));
+    request.options.lyrics = "This is a song.";
+    const dual = try backend.estimate(request);
+    try testing.expect(dual.scratch_bytes > base.scratch_bytes);
+    request.options.cfg = 1.75;
+    try testing.expect((try backend.estimate(request)).scratch_bytes < dual.scratch_bytes);
+    request.options.dual_cfg = .{ .audio = 2, .lyrics = 1 };
+    try testing.expectError(error.AmbiguousCfg, backend.estimate(request));
+    request.options.cfg = null;
+    request.options.dual_cfg.?.audio = std.math.inf(f32);
+    try testing.expectError(error.InvalidArGuidance, backend.estimate(request));
+    request.options.dual_cfg = null;
+    request.options.steps = 129;
+    try testing.expectError(error.InvalidSteps, backend.estimate(request));
+    request.options.steps = 1;
+    request.options.seconds = 481;
+    try testing.expectError(error.InvalidDuration, backend.estimate(request));
+    request.options.seconds = 480;
+    const long_style = try allocator.alloc(u8, (64 << 10) + 1);
+    defer allocator.free(long_style);
+    @memset(long_style, 'a');
+    request.prompt = long_style[1..];
+    try testing.expect((try backend.estimate(request)).scratch_bytes > base.scratch_bytes);
+    request.prompt = long_style;
+    try testing.expectError(error.PromptTooLong, backend.estimate(request));
+    request.prompt = "\xff";
+    try testing.expectError(error.InvalidPromptUtf8, backend.estimate(request));
+}
+
+const small_id = "stable-audio-3-sm-music";
+const instrumental = "{\"model\":\"" ++ yue2.id ++ "\",\"prompt\":\"Instrumental, warm ambient piano and soft cello, 84 BPM\",\"seconds\":8,\"steps\":8,\"seed\":4646}";
+const small_request = "{\"model\":\"" ++ small_id ++ "\",\"prompt\":\"Ambient piano\",\"seconds\":1,\"steps\":1,\"seed\":4646}";
+const medium_request = "{\"prompt\":\"Ambient piano\",\"seconds\":1,\"steps\":1,\"seed\":4646}";
+
+fn resident(runner: *jobs.JobRunner, model: []const u8) ?registry_mod.ModelRegistry.Residency {
+    const status = runner.status();
+    for (status.resident_models[0..status.resident_count]) |entry| {
+        if (eql(model, entry.id)) return entry;
+    }
+    return null;
+}
+
+fn syncPost(listener: *net.Server, runner: *jobs.JobRunner, body: []const u8, rate: u32) !void {
+    const reply = try exchange(listener, runner, "POST", "/v1/audio/generate?sync=true", body, "");
+    defer reply.deinit();
+    try check(reply, "HTTP/1.1 200", "RIFF");
+    try testing.expectEqual(rate, (try wav.inspectPcm(reply.body())).sample_rate);
+}
+
+test "live registry discovers all three models and reports missing YuE2 assets independently" {
+    const dir = weights.envModelsDir() orelse return error.SkipZigTest;
+    const yue2_dir = weights.envYue2Dir() orelse return error.SkipZigTest;
+    var registry: registry_mod.ModelRegistry = .{};
+    var bundles: registry_mod.Bundles = .{};
+    try bundles.discover(&registry, allocator, io, .{ .models_dir = dir, .yue2_dir = yue2_dir });
+    try testing.expectEqual(@as(usize, 3), registry.count);
+    for ([_][]const u8{ api.default_model, small_id, yue2.id }, 0..) |id, i| {
+        try testing.expectEqual(@as(?usize, i), registry.find(id));
+        try testing.expect(registry.storage[i].backend.describe().available);
+    }
+    registry = .{};
+    try bundles.discover(&registry, allocator, io, .{ .models_dir = dir });
+    try testing.expect(registry.storage[0].backend.describe().available);
+    try testing.expect(registry.storage[1].backend.describe().available);
+    const unavailable = registry.storage[2].backend.describe();
+    try testing.expect(!unavailable.available);
+    try testing.expectEqual(@as(usize, 2), unavailable.missing_components.len);
+    try testing.expectEqualStrings(yue2_common.backbone_file, unavailable.missing_components[0]);
+    try testing.expectEqualStrings(yue2_common.vae_file, unavailable.missing_components[1]);
+    registry = .{};
+    try bundles.discover(&registry, allocator, io, .{ .yue2_dir = yue2_dir });
+    try testing.expect(!registry.storage[0].backend.describe().available);
+    try testing.expect(!registry.storage[1].backend.describe().available);
+    try testing.expect(registry.storage[2].backend.describe().available);
+}
+
+test "live HTTP YuE2 renders, cancels and shares the working-set budget with both SA3 models" {
+    const dir = weights.envModelsDir() orelse return error.SkipZigTest;
+    const yue2_dir = weights.envYue2Dir() orelse return error.SkipZigTest;
+    var bundles: registry_mod.Bundles = .{};
+    var registry: registry_mod.ModelRegistry = .{};
+    try bundles.discover(&registry, allocator, io, .{ .models_dir = dir, .yue2_dir = yue2_dir });
+    var cap: u64 = 0;
+    for (registry.storage[0..registry.count], 0..) |entry, i| {
+        const estimate = try entry.backend.estimate(.{
+            .prompt = "Instrumental, warm ambient piano and soft cello, 84 BPM",
+            .options = .{ .seconds = if (i == 2) 8 else 1, .steps = if (i == 2) 8 else 1 },
+        });
+        cap = @max(cap, estimate.weight_bytes + estimate.scratch_bytes);
+    }
+    var runner: jobs.JobRunner = .{
+        .allocator = allocator,
+        .io = io,
+        .registry = &registry,
+        .metallib = metallib,
+        .config = .{ .memory_cap = cap + (16 << 20) },
+    };
+    try runner.start();
+    defer runner.deinit();
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try loopback.listen(io, .{});
+    defer listener.deinit(io);
+
+    {
+        const too_large = "{\"model\":\"" ++ yue2.id ++ "\",\"prompt\":\"ambient\",\"seconds\":480,\"lyrics\":\"a song\"}";
+        const reply = try post(&listener, &runner, too_large);
+        defer reply.deinit();
+        try check(reply, "HTTP/1.1 503", "MemoryBudgetExceeded");
+    }
+    try syncPost(&listener, &runner, small_request, 44100);
+    try testing.expect(resident(&runner, small_id) != null);
+    {
+        const accepted = try post(&listener, &runner, instrumental);
+        defer accepted.deinit();
+        try check(accepted, "HTTP/1.1 202", "\"job_id\":\"2\"");
+        const events = try exchange(&listener, &runner, "GET", "/v1/audio/jobs/2/events", "", "");
+        defer events.deinit();
+        try check(events, "HTTP/1.1 200", "event: completed");
+        const state = runner.get(2).?;
+        try testing.expectEqual(state.completed_units, state.total_units);
+        try testing.expect(state.completed_units > 8 and state.completed_units < 18_000);
+        for ([_][]const u8{ "load", "score", "music", "flow", "vae", "wav" }) |stage| {
+            var found = false;
+            for (state.stage_timings[0..state.stages]) |timing| {
+                if (eql(timing.stage, stage) and timing.wall_ms > 0) found = true;
+            }
+            try testing.expect(found);
+        }
+        const reply = try exchange(&listener, &runner, "GET", "/v1/audio/jobs/2/result", "", "");
+        defer reply.deinit();
+        try check(reply, "HTTP/1.1 200", "RIFF");
+        const pcm = try wav.inspectPcm(reply.body());
+        try testing.expectEqual(@as(u32, 48000), pcm.sample_rate);
+        try testing.expectEqual(@as(u16, 2), pcm.channels);
+        try testing.expectEqual(@as(usize, 1920 * 200 - 64), pcm.frames());
+        try testing.expectEqual(pcm.frames(), state.timings.frames);
+        try testing.expect(std.mem.indexOf(u8, reply.header(), "X-AudioMax-Seconds: 7.998667") != null);
+        try testing.expect(std.mem.indexOf(u8, reply.header(), "X-AudioMax-Seed: 4646") != null);
+        try testing.expect(std.mem.indexOf(u8, reply.header(), "X-AudioMax-Model: " ++ yue2.id) != null);
+        var peak: f32 = 0;
+        for (0..pcm.frames()) |frame| {
+            for (0..2) |channel| peak = @max(peak, @abs(pcm.sample(frame, channel)));
+        }
+        try testing.expect(std.math.isFinite(peak) and peak > 0);
+    }
+    try testing.expect(resident(&runner, small_id) == null);
+    const idle_yue2 = resident(&runner, yue2.id).?.bytes;
+    try testing.expect(idle_yue2 > 0 and idle_yue2 < (32 << 20));
+    try syncPost(&listener, &runner, small_request, 44100);
+    {
+        const accepted = try post(&listener, &runner, instrumental);
+        defer accepted.deinit();
+        try check(accepted, "HTTP/1.1 202", "\"job_id\":\"4\"");
+        var state = runner.get(4).?;
+        while (!state.status.terminal() and !(eql(state.stage, "music") and state.completed_units > 0))
+            state = runner.wait(4, state.revision).?;
+        try testing.expectEqual(.running, state.status);
+        try testing.expect(resident(&runner, yue2.id).?.bytes > idle_yue2);
+        try testing.expect(resident(&runner, small_id) == null);
+        const cancelled = try exchange(&listener, &runner, "DELETE", "/v1/audio/jobs/4", "", "");
+        defer cancelled.deinit();
+        try check(cancelled, "HTTP/1.1 200", "cancel");
+        while (!state.status.terminal()) state = runner.wait(4, state.revision).?;
+        try testing.expectEqual(.cancelled, state.status);
+        try testing.expectEqual(idle_yue2, resident(&runner, yue2.id).?.bytes);
+        const no_result = try exchange(&listener, &runner, "GET", "/v1/audio/jobs/4/result", "", "");
+        defer no_result.deinit();
+        try check(no_result, "HTTP/1.1 404", "ResultNotFound");
+    }
+    try syncPost(&listener, &runner, small_request, 44100);
+    try syncPost(&listener, &runner, medium_request, 44100);
+    try testing.expect(resident(&runner, api.default_model) != null);
+    try testing.expect(resident(&runner, small_id) == null);
+    try testing.expect(resident(&runner, yue2.id) == null);
 }

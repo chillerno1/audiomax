@@ -10,6 +10,7 @@ const net = std.Io.net;
 const eql = std.mem.eql;
 
 const max_connections = 64;
+const max_request_body_bytes = 96 << 20;
 const job_prefix = "/v1/audio/jobs/";
 
 pub fn serve(runner: *JobRunner, address: net.IpAddress) !void {
@@ -212,7 +213,7 @@ fn decodeAudio(allocator: Allocator, text: ?[]const u8) !?[]const u8 {
 }
 
 fn decodeRequest(allocator: Allocator, body: []const u8) !api.Request {
-    var input = try std.json.parseFromSliceLeaky(JsonRequest, allocator, body, .{ .max_value_len = api.max_audio_bytes });
+    var input = try std.json.parseFromSliceLeaky(JsonRequest, allocator, body, .{ .max_value_len = max_request_body_bytes });
     inline for (@typeInfo(JsonOptions).@"struct".field_names) |field| {
         if (@field(input, field)) |value| {
             if (@field(input.options, field) != null) return error.DuplicateOption;
@@ -235,7 +236,7 @@ fn generate(runner: *JobRunner, request: *Request, sync: bool) !void {
         return fail(allocator, request, .bad_request, "AmbiguousBodyLength");
     if (request.head.transfer_compression != .identity)
         return fail(allocator, request, .unsupported_media_type, "UnsupportedContentEncoding");
-    if ((request.head.content_length orelse 0) > api.max_audio_bytes)
+    if ((request.head.content_length orelse 0) > max_request_body_bytes)
         return fail(allocator, request, .payload_too_large, "RequestBodyTooLarge");
 
     const accepted = accepted: {
@@ -248,11 +249,11 @@ fn generate(runner: *JobRunner, request: *Request, sync: bool) !void {
             const bytes = try a.alloc(u8, @intCast(length));
             reader.readSliceAll(bytes) catch return fail(allocator, request, .bad_request, "IncompleteBody");
             break :body bytes;
-        } else reader.allocRemaining(a, .limited(api.max_audio_bytes + 1)) catch |err| {
+        } else reader.allocRemaining(a, .limited(max_request_body_bytes + 1)) catch |err| {
             const oversized = err == error.StreamTooLong;
             return fail(allocator, request, if (oversized) .payload_too_large else .bad_request, if (oversized) "RequestBodyTooLarge" else "InvalidBody");
         };
-        if (body.len > api.max_audio_bytes) return fail(allocator, request, .payload_too_large, "RequestBodyTooLarge");
+        if (body.len > max_request_body_bytes) return fail(allocator, request, .payload_too_large, "RequestBodyTooLarge");
         const generation = decodeRequest(a, body) catch |err| return fail(allocator, request, .bad_request, @errorName(err));
         break :accepted runner.submit(generation) catch |err| {
             const status: std.http.Status = switch (err) {

@@ -49,11 +49,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     yue2.addImport("kernel_abi", abi);
-    yue2.link_libcpp = true;
-    yue2.addCSourceFile(.{
-        .file = b.path("src/yue2/sampling_order.cpp"),
-        .flags = &.{ "-O3", "-std=c++17" },
-    });
+    addYue2Sampler(b, yue2);
+    addYue2Sampler(b, exe_module);
     const suites = .{
         .{ "test-core", "Run NPZ, fixture loader, and GPU kernel tests", "src/tests.zig" },
         .{ "test-t5gemma", "Run T5Gemma track tests", "src/t5gemma_tests.zig" },
@@ -72,6 +69,8 @@ pub fn build(b: *std.Build) void {
         test_module.addOptions("test_options", test_options);
         if (comptime std.mem.startsWith(u8, suite[0], "test-yue2-"))
             test_module.addImport("yue2", yue2);
+        if (comptime std.mem.eql(u8, suite[0], "test-integration") or std.mem.eql(u8, suite[0], "test-sa3-small"))
+            addYue2Sampler(b, test_module);
         if (i == 0) test_module.linkFramework("Accelerate", .{});
         const run_tests = b.addRunArtifact(b.addTest(.{
             .name = suite[0],
@@ -83,6 +82,14 @@ pub fn build(b: *std.Build) void {
         step.dependOn(&run_tests.step);
         all_tests.dependOn(step);
     }
+}
+
+fn addYue2Sampler(b: *std.Build, module: *std.Build.Module) void {
+    module.link_libcpp = true;
+    module.addCSourceFile(.{
+        .file = b.path("src/yue2/sampling_order.cpp"),
+        .flags = &.{ "-O3", "-std=c++17" },
+    });
 }
 
 fn rootModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, path: []const u8) *std.Build.Module {

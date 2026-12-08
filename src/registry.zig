@@ -3,6 +3,7 @@ const std = @import("std");
 const api = @import("backend.zig");
 const sa3 = @import("sa3_backend.zig");
 const sa3_small = @import("sa3_small_backend.zig");
+const yue2 = @import("yue2_backend.zig");
 const Precision = @import("same_l.zig").Precision;
 
 pub const max_models = 16;
@@ -101,19 +102,23 @@ pub const ModelRegistry = struct {
     }
 };
 
-const Factories = struct {
-    const table = .{ sa3.Backend, sa3_small.Backend };
+pub const DiscoveryConfig = struct {
+    models_dir: []const u8 = "",
+    yue2_dir: []const u8 = "",
+    precision: Precision = .fp32,
 };
 
 /// Storage for compiled-in model factories. Keep at a stable address while
 /// the registry is in use, including while HTTP clients read descriptors.
 pub const Bundles = struct {
-    storage: @Tuple(&Factories.table) = undefined,
+    storage: struct { sa3.Backend, sa3_small.Backend, yue2.Backend } = undefined,
 
-    pub fn discover(self: *Bundles, registry: *ModelRegistry, allocator: std.mem.Allocator, io: std.Io, dir: []const u8, precision: Precision) !void {
-        inline for (Factories.table, 0..) |Factory, i| {
-            self.storage[i] = try Factory.discover(allocator, io, dir, precision);
-            try registry.add(self.storage[i].backend());
-        }
+    pub fn discover(self: *Bundles, registry: *ModelRegistry, allocator: std.mem.Allocator, io: std.Io, config: DiscoveryConfig) !void {
+        self.storage = .{
+            try sa3.Backend.discover(allocator, io, config.models_dir, config.precision),
+            try sa3_small.Backend.discover(allocator, io, config.models_dir, config.precision),
+            try yue2.Backend.discover(allocator, io, config.models_dir, config.yue2_dir),
+        };
+        inline for (&self.storage) |*model| try registry.add(model.backend());
     }
 };
