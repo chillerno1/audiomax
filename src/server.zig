@@ -107,6 +107,11 @@ fn route(runner: *JobRunner, request: *Request) !void {
     const path = uri.first();
     const query = uri.next() orelse "";
     if (request.head.method == .GET) {
+        if (eql(u8, path, "/v1/loras")) {
+            var arena: std.heap.ArenaAllocator = .init(allocator);
+            defer arena.deinit();
+            return json(allocator, request, .ok, .{ .loras = try @import("lora.zig").list(arena.allocator(), runner.io, runner.registry.loras_dir) });
+        }
         if (eql(u8, path, "/health")) return json(allocator, request, .ok, .{ .status = "ok", .engine = "audiomax", .version = "0.1.0" });
         if (eql(u8, path, "/v1/models")) {
             var descriptors: [registry.max_models]api.ModelDescriptor = undefined;
@@ -178,6 +183,7 @@ const JsonOptions = struct {
     inpaint_end: ?f64 = null,
     lyrics: ?[]const u8 = null,
     dual_cfg: ?api.DualCfg = null,
+    loras: ?[]const api.LoraSpec = null,
 };
 
 const JsonRequest = struct {
@@ -200,6 +206,7 @@ const JsonRequest = struct {
     inpaint_end: ?f64 = null,
     lyrics: ?[]const u8 = null,
     dual_cfg: ?api.DualCfg = null,
+    loras: ?[]const api.LoraSpec = null,
 };
 
 fn decodeAudio(allocator: Allocator, text: ?[]const u8) !?[]const u8 {
@@ -224,8 +231,7 @@ fn decodeRequest(allocator: Allocator, body: []const u8) !api.Request {
     inline for (@typeInfo(api.Options).@"struct".field_names) |field| {
         @field(request.options, field) = if (comptime eql(u8, field, "init_audio") or eql(u8, field, "inpaint_audio"))
             try decodeAudio(allocator, @field(input.options, field ++ "_b64"))
-        else
-            @field(input.options, field);
+        else if (comptime eql(u8, field, "loras")) input.options.loras orelse &.{} else @field(input.options, field);
     }
     return request;
 }

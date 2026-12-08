@@ -143,9 +143,14 @@ pub const JobRunner = struct {
         const model = backend.describe();
         const estimate = try backend.estimate(request);
         if (!model.available) return error.ModelUnavailable;
-        const o = request.options;
-        const bytes = request.prompt.len + length(o.lyrics) + length(o.negative_prompt) +
+        var resolution: std.heap.ArenaAllocator = .init(self.allocator);
+        defer resolution.deinit();
+        var resolved = request;
+        try @import("lora.zig").resolve(resolution.allocator(), self.io, self.registry.loras_dir, &resolved, false);
+        const o = resolved.options;
+        var bytes = request.prompt.len + length(o.lyrics) + length(o.negative_prompt) +
             length(o.init_audio) + length(o.inpaint_audio);
+        for (o.loras) |spec| bytes += spec.name.len;
         self.lock();
         defer self.unlock();
         if (self.stopping or !self.service.ready) return error.RunnerUnavailable;
@@ -154,7 +159,7 @@ pub const JobRunner = struct {
         const slot = self.freeSlot() orelse return error.QueueFull;
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         errdefer arena.deinit();
-        var copy = try request.clone(arena.allocator());
+        var copy = try resolved.clone(arena.allocator());
         copy.model = model.id;
         var seed: u64 = undefined;
         if (request.seed) |value| seed = value else self.io.random(std.mem.asBytes(&seed));

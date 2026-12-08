@@ -76,7 +76,7 @@ pub fn Implementation(
                     .max_seconds = 380,
                     .duration_semantics = .exact,
                     .accepted_input_roles = if (audio_input) &.{ .prompt, .negative_prompt, .init_audio, .inpaint_audio } else &.{ .prompt, .negative_prompt },
-                    .supports = .{ .negative_prompt = true, .steps = true, .cfg = true, .apg = true, .audio_to_audio = audio_input, .inpainting = audio_input },
+                    .supports = .{ .loras = true, .negative_prompt = true, .steps = true, .cfg = true, .apg = true, .audio_to_audio = audio_input, .inpainting = audio_input },
                     .defaults = defaults,
                 };
             }
@@ -146,6 +146,7 @@ pub fn Implementation(
             fn unload(ptr: *anyopaque) void {
                 const self: *BackendImpl = @ptrCast(@alignCast(ptr));
                 if (self.loaded) |*r| {
+                    r.adapters.clear(r.diffusion.bundle.arena.allocator);
                     r.session.deinit();
                     if (r.codec_scratch) |*s| s.deinit();
                     if (audio_input) r.encoder.deinit();
@@ -171,9 +172,10 @@ pub fn Implementation(
                 try request.validate(describe(self));
                 const config = try Config.init(request);
                 const resident = if (self.loaded) |*r| r else return error.ModelNotLoaded;
-                if (!audio_input and resident.active_job) return error.ModelBusy;
+                if (resident.active_job) return error.ModelBusy;
+                try resident.adapters.apply(ctx.allocator, &resident.diffusion.bundle, id, request.options.loras);
                 const job = try ctx.allocator.create(JobImpl);
-                if (!audio_input) resident.active_job = true;
+                resident.active_job = true;
                 job.* = .{
                     .resident = resident,
                     .allocator = ctx.allocator,
@@ -199,6 +201,7 @@ pub fn Implementation(
             session: Session = undefined,
             codec_scratch: ?codec.Scratch = null,
             active_job: bool = false,
+            adapters: @import("lora.zig").State = .{},
 
             fn scratch(self: *Resident, ctx: metal.MetalCtx, length: u32) !*codec.Scratch {
                 if (audio_input) {
@@ -319,7 +322,7 @@ pub fn Implementation(
                 if (self.encoded) |samples| self.allocator.free(samples);
                 if (self.float_audio) |samples| self.allocator.free(samples);
                 self.resident.session.eps = null;
-                if (!audio_input) self.resident.active_job = false;
+                self.resident.active_job = false;
                 self.allocator.destroy(self);
             }
 

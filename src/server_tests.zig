@@ -657,3 +657,43 @@ test "live HTTP YuE2 renders, cancels and shares the working-set budget with bot
     try testing.expect(resident(&runner, small_id) == null);
     try testing.expect(resident(&runner, yue2.id) == null);
 }
+
+test "live HTTP discovers new adapters and validates request selections" {
+    const dir = weights.envModelsDir() orelse return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer allocator.free(root);
+    var registry: registry_mod.ModelRegistry = .{ .loras_dir = root };
+    var bundles: registry_mod.Bundles = .{};
+    try bundles.discover(&registry, allocator, io, .{ .models_dir = dir });
+    var runner: jobs.JobRunner = .{ .allocator = allocator, .io = io, .registry = &registry, .metallib = metallib };
+    try runner.start();
+    defer runner.deinit();
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try loopback.listen(io, .{});
+    defer listener.deinit(io);
+    const before = try exchange(&listener, &runner, "GET", "/v1/loras", "", "");
+    defer before.deinit();
+    try check(before, "HTTP/1.1 200", "\"loras\":[]");
+    var nested = try tmp.dir.createDirPathOpen(io, "trained", .{});
+    defer nested.close(io);
+    inline for (.{ api.default_model, small_id }) |id| {
+        const header = "{\"__metadata__\":{\"lora_config\":\"{\\\"base_model\\\":\\\"" ++ id ++ "\\\"}\"}," ++
+            "\"model.postprocess_conv.parametrizations.weight.0.lora_A\":{\"dtype\":\"F16\",\"shape\":[1,256],\"data_offsets\":[0,512]}," ++
+            "\"model.postprocess_conv.parametrizations.weight.0.lora_B\":{\"dtype\":\"F16\",\"shape\":[256,1],\"data_offsets\":[512,1024]}}";
+        var bytes: [8 + header.len + 1024]u8 = @splat(0);
+        std.mem.writeInt(u64, bytes[0..8], header.len, .little);
+        @memcpy(bytes[8..][0..header.len], header);
+        try nested.writeFile(io, .{ .sub_path = id ++ ".safetensors", .data = &bytes });
+        const listing = try exchange(&listener, &runner, "GET", "/v1/loras", "", "");
+        defer listing.deinit();
+        try check(listing, "HTTP/1.1 200", id ++ ".safetensors");
+        try syncPost(&listener, &runner, "{\"model\":\"" ++ id ++ "\",\"prompt\":\"piano\",\"options\":{\"seconds\":1,\"steps\":1,\"loras\":[{\"name\":\"" ++ id ++ "\"}]}}", 44100);
+    }
+    inline for (.{ .{ yue2.id, small_id, "UnsupportedLoras" }, .{ api.default_model, small_id, "IncompatibleLoraBaseModel" }, .{ small_id, "../test", "InvalidLoraName" }, .{ small_id, "absent", "UnknownLora" } }) |case| {
+        const reply = try post(&listener, &runner, "{\"model\":\"" ++ case[0] ++ "\",\"prompt\":\"piano\",\"options\":{\"loras\":[{\"name\":\"" ++ case[1] ++ "\"}]}}");
+        defer reply.deinit();
+        try check(reply, "HTTP/1.1 400", case[2]);
+    }
+}

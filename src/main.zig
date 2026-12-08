@@ -23,6 +23,8 @@ const help =
     \\  verify     --models-dir DIR [--golden-dir DIR]
     \\  bench      --models-dir DIR [--runs 5] [--ledger FILE.jsonl]
     \\  serve      [--models-dir DIR] [--yue2-dir DIR] [--host 127.0.0.1] [--port 8082] [--memory-cap-mib N]
+    \\  info, serve, generate accept --loras-dir DIR (AUDIOMAX_LORAS_DIR).
+    \\  generate accepts up to four --lora ID_OR_PATH[:STRENGTH] flags.
     \\  Directories can also be set with AUDIOMAX_MODELS_DIR and AUDIOMAX_YUE2_DIR.
     \\  generate defaults to stable-audio-3-medium. Run info for model defaults.
     \\  generate, verify, bench, serve accept --codec-precision fp32|fast (default fp32).
@@ -31,6 +33,8 @@ const help =
 
 const Flag = enum {
     @"models-dir",
+    @"loras-dir",
+    lora,
     @"yue2-dir",
     lyrics,
     cot,
@@ -62,7 +66,7 @@ const Flag = enum {
     fn allowed(self: Flag, command: Command) bool {
         return switch (self) {
             .@"models-dir" => true,
-            .@"yue2-dir" => command == .info or command == .generate or command == .serve,
+            .@"loras-dir", .@"yue2-dir" => command == .info or command == .generate or command == .serve,
             .@"codec-precision" => command != .info,
             .@"golden-dir" => command == .verify,
             .runs, .ledger => command == .bench,
@@ -73,6 +77,8 @@ const Flag = enum {
 };
 
 const Args = struct {
+    loras: [4]api.LoraSpec = undefined,
+    num_loras: usize = 0,
     values: std.EnumArray(Flag, ?[]const u8) = .initFill(null),
 
     fn parse(command: Command, args: []const [:0]const u8) !Args {
@@ -86,6 +92,14 @@ const Args = struct {
                 break :blk std.meta.stringToEnum(Flag, name[2..]) orelse return error.UnknownFlag;
             };
             if (!flag.allowed(command)) return error.UnknownFlag;
+            if (flag == .lora) {
+                if (self.num_loras == 4) return error.TooManyLoras;
+                const value = args[index + 1];
+                const sep = std.mem.lastIndexOfScalar(u8, value, ':');
+                self.loras[self.num_loras] = .{ .name = if (sep) |i| value[0..i] else value, .strength = if (sep) |i| try std.fmt.parseFloat(f32, value[i + 1 ..]) else 1 };
+                self.num_loras += 1;
+                continue;
+            }
             if (self.get(flag) != null) return error.DuplicateFlag;
             self.values.set(flag, args[index + 1]);
         }
@@ -137,7 +151,8 @@ fn execute(init: std.process.Init) !void {
     if (dir.len == 0 and yue2_dir.len == 0 and command != .info) return error.MissingModelsDirectory;
     const exe_dir = try std.process.executableDirPathAlloc(io, init.arena.allocator());
     const path = try std.fs.path.joinZ(init.arena.allocator(), &.{ exe_dir, "audiomax.metallib" });
-    var registry: registry_mod.ModelRegistry = .{};
+    const loras_dir = params.get(.@"loras-dir") orelse if (std.c.getenv("AUDIOMAX_LORAS_DIR")) |s| std.mem.span(s) else "";
+    var registry: registry_mod.ModelRegistry = .{ .loras_dir = loras_dir };
     var bundles: registry_mod.Bundles = .{};
     try bundles.discover(&registry, allocator, io, .{ .models_dir = dir, .yue2_dir = yue2_dir, .precision = precision });
 
@@ -171,12 +186,14 @@ fn execute(init: std.process.Init) !void {
             try std.json.Stringify.value(entry.backend.describe(), .{ .whitespace = .indent_2 }, out);
             try out.writeByte('\n');
         }
+        try std.json.Stringify.value(.{ .loras = try @import("lora.zig").list(init.arena.allocator(), io, loras_dir) }, .{}, out);
+        try out.writeByte('\n');
         return out.flush();
     }
     const ctx: api.Context = .{ .metal = metal, .allocator = allocator, .io = io };
     const count = (try params.int(usize, .runs)) orelse 5;
     if (count < 1 or count > 1000) return error.InvalidRunCount;
-    if (command == .generate) return generate(ctx, backend, params, out);
+    if (command == .generate) return generate(ctx, backend, params, loras_dir, out);
     try backend.load(ctx);
     defer backend.unload();
     if (command == .verify) {
@@ -186,7 +203,7 @@ fn execute(init: std.process.Init) !void {
     return cli.bench(ctx, backend, precision, count, params.get(.ledger), out);
 }
 
-fn generate(ctx: api.Context, backend: api.AudioBackend, args: Args, out: *std.Io.Writer) !void {
+fn generate(ctx: api.Context, backend: api.AudioBackend, args: Args, loras_dir: []const u8, out: *std.Io.Writer) !void {
     const path = args.get(.o) orelse return error.MissingOutputPath;
     const prompt = args.get(.prompt) orelse return error.MissingPrompt;
     const cwd = std.Io.Dir.cwd();
@@ -198,11 +215,12 @@ fn generate(ctx: api.Context, backend: api.AudioBackend, args: Args, out: *std.I
     const dual_audio = try args.float(f32, .@"dual-cfg-audio");
     const dual_lyrics = try args.float(f32, .@"dual-cfg-lyrics");
     if ((dual_audio == null) != (dual_lyrics == null)) return error.IncompleteDualCfg;
-    const request: api.Request = .{
+    var request: api.Request = .{
         .model = backend.describe().id,
         .prompt = prompt,
         .seed = try args.int(u64, .seed),
         .options = .{
+            .loras = args.loras[0..args.num_loras],
             .lyrics = args.get(.lyrics),
             .dual_cfg = if (dual_audio) |audio| .{ .audio = audio, .lyrics = dual_lyrics.? } else null,
             .negative_prompt = args.get(.@"negative-prompt"),
@@ -218,6 +236,10 @@ fn generate(ctx: api.Context, backend: api.AudioBackend, args: Args, out: *std.I
             .inpaint_end = try args.float(f64, .@"inpaint-end"),
         },
     };
+    var arena: std.heap.ArenaAllocator = .init(ctx.allocator);
+    defer arena.deinit();
+    try request.validate(backend.describe());
+    try @import("lora.zig").resolve(arena.allocator(), ctx.io, loras_dir, &request, true);
     _ = try backend.estimate(request);
     try backend.load(ctx);
     defer backend.unload();

@@ -53,6 +53,7 @@ pub fn build(b: *std.Build) void {
     addYue2Sampler(b, exe_module);
     const suites = .{
         .{ "test-core", "Run NPZ, fixture loader, and GPU kernel tests", "src/tests.zig" },
+        .{ "test-lora", "Run native adapter parity tests", "src/lora_tests.zig" },
         .{ "test-t5gemma", "Run T5Gemma track tests", "src/t5gemma_tests.zig" },
         .{ "test-dit", "Run DiT track tests", "src/dit_tests.zig" },
         .{ "test-same-l", "Run SAME-L track tests", "src/same_l_tests.zig" },

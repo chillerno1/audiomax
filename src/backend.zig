@@ -7,6 +7,7 @@ pub const default_model = "stable-audio-3-medium";
 pub const max_audio_bytes = 64 << 20;
 
 pub const Capabilities = struct {
+    loras: bool = false,
     lyrics: bool = false,
     negative_prompt: bool = false,
     steps: bool = false,
@@ -47,7 +48,10 @@ pub const ModelDescriptor = struct {
 pub const InputRole = enum { prompt, negative_prompt, lyrics, init_audio, inpaint_audio };
 pub const DualCfg = struct { lyrics: f32, audio: f32 };
 
+pub const LoraSpec = struct { name: []const u8, strength: f32 = 1 };
+
 pub const Options = struct {
+    loras: []const LoraSpec = &.{},
     lyrics: ?[]const u8 = null,
     negative_prompt: ?[]const u8 = null,
     seconds: ?f64 = null,
@@ -81,6 +85,9 @@ pub const Request = struct {
         inline for (.{ "lyrics", "negative_prompt", "init_audio", "inpaint_audio" }) |name| {
             if (@field(self.options, name)) |value| @field(request.options, name) = try allocator.dupe(u8, value);
         }
+        const specs = try allocator.dupe(LoraSpec, self.options.loras);
+        for (specs) |*s| s.name = try allocator.dupe(u8, s.name);
+        request.options.loras = specs;
         return request;
     }
 
@@ -88,6 +95,9 @@ pub const Request = struct {
         @setFloatMode(.strict);
         const o = self.options;
         const s = model.supports;
+        if (o.loras.len > 0 and !s.loras) return error.UnsupportedLoras;
+        if (o.loras.len > 4) return error.TooManyLoras;
+        for (o.loras) |spec| if (!std.math.isFinite(spec.strength) or spec.strength < -2 or spec.strength > 4) return error.InvalidLoraStrength;
         const seconds = o.seconds orelse model.defaults.seconds;
         if (!std.math.isFinite(seconds) or seconds < 1 or seconds > model.max_seconds) return error.InvalidDuration;
         if (o.lyrics != null and !s.lyrics) return error.UnsupportedLyrics;

@@ -21,6 +21,7 @@ pub const ModelRegistry = struct {
         pins: usize,
     };
 
+    loras_dir: []const u8 = "",
     storage: [max_models]Entry = undefined,
     count: usize = 0,
     budget: u64 = 0,

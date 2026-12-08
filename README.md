@@ -74,7 +74,7 @@ Download the four official Stable Audio 3 Medium MLX weight archives from [`stab
 ```sh
 zig build -Doptimize=ReleaseFast
 
-# Run all 26 core, model, and HTTP integration tests
+# Run core, model, and HTTP integration tests
 AUDIOMAX_MODELS_DIR=./models zig build test -Doptimize=ReleaseFast
 ```
 
@@ -106,6 +106,18 @@ AUDIOMAX_MODELS_DIR=./models zig build test -Doptimize=ReleaseFast
 ./zig-out/bin/audiomax bench --models-dir ./models --codec-precision fast --runs 5
 ```
 
+#### SA3 adapters
+
+Set `--loras-dir DIR` or `AUDIOMAX_LORAS_DIR` on `info`, `generate`, or `serve`. AudioMax scans this directory and its immediate subdirectories, including symlinks, on each listing and adapter request. Each adapter ID is its filename without `.safetensors`. Use unique filenames across the directory.
+
+Both SA3 models accept native LoRA, DoRA rows (`dora` or `dora-rows`), and `dora-cols`. On the CLI, repeat `--lora ID_OR_PATH[:STRENGTH]` for up to four adapters. HTTP clients use the `name` field with an ID or filename. Strength defaults to 1 and accepts finite values from −2 to 4. Omit the adapters or send an empty array for the original model weights.
+
+```json
+{"model":"stable-audio-3-sm-music","prompt":"ambient piano","options":{"loras":[{"name":"my-vibe","strength":0.75}]}}
+```
+
+To regenerate adapter parity fixtures, run `scripts/gen_lora_golden.py --sa3-mlx-dir PATH` with the reference MLX environment after generating the medium forward fixtures. Run `zig build test-lora` with `AUDIOMAX_MODELS_DIR` set.
+
 ### 5. Run the HTTP Server (`audiomax serve`)
 ```sh
 ./zig-out/bin/audiomax serve \
@@ -117,6 +129,7 @@ AUDIOMAX_MODELS_DIR=./models zig build test -Doptimize=ReleaseFast
 #### HTTP API Endpoints
 - `GET /health` — liveness probe (`{"status":"ok","engine":"audiomax","version":"0.1.0"}`)
 - `GET /v1/audio/status` — device name, readiness, active job, queue depth, resident models, and memory budget
+- `GET /v1/loras` — current adapter IDs, filenames, model compatibility, and checkpoint metadata
 - `GET /v1/models` — capability manifest per registered model (`family`, `sample_rate`, `max_seconds`, `accepted_input_roles`, `supports`, `defaults`)
 - `POST /v1/audio/generate` — submits a generation job (`202 Accepted` with `job_id`, `status_url`, `events_url`, `result_url`); pass `?sync=true` or `Accept: audio/wav` to wait and receive raw `audio/wav` bytes directly with `X-AudioMax-*` timing headers
 - `GET /v1/audio/jobs/{id}` — current job status, stage, unit progress, and timings
