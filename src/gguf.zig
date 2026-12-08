@@ -1,17 +1,20 @@
 //! Read-only GGUF v3. Descriptors and metadata borrow the file mapping.
 const std = @import("std");
 const metal = @import("metal.zig");
+const gemm = @import("gemm.zig");
 const Allocator = std.mem.Allocator;
 
 pub const DType = enum(u32) {
     f32 = 0,
+    q8_0 = 8,
     bf16 = 30,
 
-    pub fn byteSize(self: DType) usize {
-        return switch (self) {
-            .f32 => 4,
-            .bf16 => 2,
-        };
+    pub fn tensorBytes(self: DType, elements: usize, row_width: usize) !usize {
+        if (self == .q8_0) {
+            if (row_width % 32 != 0) return error.InvalidGguf;
+            return std.math.mul(usize, elements / 32, 34);
+        }
+        return std.math.mul(usize, elements, if (self == .bf16) 2 else 4);
     }
 };
 
@@ -227,7 +230,7 @@ pub const GgufFile = struct {
             if (offset % self.alignment != 0) return error.InvalidGguf;
             try self.tensors.put(self.allocator, name, .{
                 .offset = offset,
-                .byte_len = try std.math.mul(usize, elements, dtype.byteSize()),
+                .byte_len = try dtype.tensorBytes(elements, shape[ndim - 1]),
                 .dtype = dtype,
                 .ndim = @intCast(ndim),
                 .shape = shape,
@@ -257,7 +260,10 @@ pub const GgufFile = struct {
 
 pub const Filter = *const fn (name: []const u8) bool;
 
+pub const UploadLayout = enum { native, q8_split, dequant_bf16 };
+
 pub const MetalArena = struct {
+    conversion_gpu_ms: f64 = 0,
     buffer: metal.MetalBuf,
     tensors: std.StringArrayHashMapUnmanaged(Tensor),
     allocator: Allocator,
@@ -267,7 +273,7 @@ pub const MetalArena = struct {
         return .{ .buf = &self.buffer, .offset = tensor.offset, .byte_len = tensor.byte_len };
     }
 
-    fn init(file: *const GgufFile, ctx: metal.MetalCtx, filter: ?Filter) !MetalArena {
+    fn init(file: *const GgufFile, ctx: metal.MetalCtx, filter: ?Filter, layout: UploadLayout) !MetalArena {
         const allocator = file.allocator;
         var tensors: std.StringArrayHashMapUnmanaged(Tensor) = .empty;
         errdefer tensors.deinit(allocator);
@@ -275,15 +281,73 @@ pub const MetalArena = struct {
         for (file.tensors.keys(), file.tensors.values()) |name, tensor| {
             if (filter) |accept| if (!accept(name)) continue;
             var packed_tensor = tensor;
+            if (layout != .native) {
+                if (tensor.dtype == .f32) {
+                    packed_tensor.byte_len /= 2;
+                    packed_tensor.dtype = .bf16;
+                } else if (tensor.dtype == .q8_0 and layout == .dequant_bf16) {
+                    packed_tensor.byte_len = try std.math.mul(usize, tensor.byte_len / 34, 64);
+                    packed_tensor.dtype = .bf16;
+                }
+            }
             packed_tensor.offset = try alignForward(len, 64);
-            len = try std.math.add(usize, packed_tensor.offset, tensor.byte_len);
+            len = try std.math.add(usize, packed_tensor.offset, packed_tensor.byte_len);
             try tensors.put(allocator, name, packed_tensor);
         }
         const buffer = try ctx.allocShared(@max(len, 64));
-        const dest = buffer.bytes();
-        for (tensors.keys(), tensors.values()) |name, tensor|
-            @memcpy(dest[tensor.offset..][0..tensor.byte_len], file.getBytes(name).?);
-        return .{ .buffer = buffer, .tensors = tensors, .allocator = allocator };
+        errdefer buffer.deinit();
+        var conversion_gpu_ms: f64 = 0;
+        if (layout == .native) {
+            const dest = buffer.bytes();
+            for (tensors.keys(), tensors.values()) |name, tensor|
+                @memcpy(dest[tensor.offset..][0..tensor.byte_len], file.getBytes(name).?);
+        } else {
+            const kernel = try ctx.getKernel(if (layout == .q8_split) "am_q8_split" else "am_q8_bf16");
+            for (tensors.keys(), tensors.values()) |name, dst| {
+                const src = file.get(name).?;
+                if (src.dtype == .f32) {
+                    const input = std.mem.bytesAsSlice(f32, file.getBytes(name).?);
+                    const out = std.mem.bytesAsSlice(u16, buffer.bytes()[dst.offset..][0..dst.byte_len]);
+                    for (input, out) |x, *y| y.* = gemm.bf16Bits(x);
+                } else {
+                    if (src.dtype != .q8_0) return error.InvalidYue2WeightType;
+                    conversion_gpu_ms += try convertBlocks(ctx, file, src, dst, &buffer, layout, kernel);
+                }
+            }
+        }
+        return .{ .buffer = buffer, .tensors = tensors, .allocator = allocator, .conversion_gpu_ms = conversion_gpu_ms };
+    }
+
+    // Bound no-copy input residency while materializing the arena. Each wait
+    // releases at most 34 MiB of source blocks plus the two partial pages.
+    fn convertBlocks(ctx: metal.MetalCtx, file: *const GgufFile, src: Tensor, dst: Tensor, buffer: *const metal.MetalBuf, layout: UploadLayout, kernel: metal.KernelId) !f64 {
+        const page = std.heap.pageSize();
+        var gpu_ms: f64 = 0;
+        const total = src.byte_len / 34;
+        var first: usize = 0;
+        while (first < total) {
+            const blocks: u32 = @intCast(@min(total - first, 1 << 20));
+            const pos = file.data_start + src.offset + first * 34;
+            if (pos % 2 != 0) return error.InvalidGguf;
+            const base = std.mem.alignBackward(usize, pos, page);
+            const end = try alignForward(pos + @as(usize, blocks) * 34, page);
+            const source = try ctx.wrapNoCopy(@constCast(file.mapping.ptr[base..end]));
+            defer source.deinit();
+            try ctx.begin(false);
+            errdefer ctx.discard();
+            ctx.setBuf(&source, pos - base, 0);
+            if (layout == .q8_split) {
+                ctx.setBuf(buffer, dst.offset + first * 32, 1);
+                ctx.setBuf(buffer, dst.offset + total * 32 + first * 2, 3);
+            } else {
+                ctx.setBuf(buffer, dst.offset + first * 64, 1);
+            }
+            ctx.setBytes(std.mem.asBytes(&blocks), 2);
+            ctx.dispatchThreadgroups(kernel, .{ std.math.divCeil(u32, blocks, 128) catch unreachable, 1, 1 }, .{ 128, 1, 1 });
+            gpu_ms += try ctx.commitWait();
+            first += blocks;
+        }
+        return gpu_ms;
     }
 
     pub fn deinit(self: *MetalArena) void {
@@ -304,8 +368,12 @@ pub const GgufWeightBundle = struct {
     }
 
     pub fn upload(self: *GgufWeightBundle, ctx: metal.MetalCtx, filter: ?Filter) !void {
+        return self.uploadLayout(ctx, filter, .native);
+    }
+
+    pub fn uploadLayout(self: *GgufWeightBundle, ctx: metal.MetalCtx, filter: ?Filter, layout: UploadLayout) !void {
         if (self.arena != null) return error.GgufAlreadyUploaded;
-        self.arena = try MetalArena.init(&self.file, ctx, filter);
+        self.arena = try MetalArena.init(&self.file, ctx, filter, layout);
     }
 
     pub fn deinit(self: *GgufWeightBundle) void {

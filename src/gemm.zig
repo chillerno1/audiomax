@@ -152,3 +152,59 @@ pub fn benchmarkMilliseconds(comptime variant: Variant, ctx: metal.MetalCtx, p: 
     if (ms <= 0) return error.MetalTimingUnavailable;
     return ms / repeats;
 }
+
+/// YuE2 AR projections with one contiguous int8 plane followed by FP16 block
+/// scales. Large prompts reuse a single projection-sized FP16 NAX workspace.
+pub const Q8Projections = struct {
+    pub const direct_rows = 32;
+    linear: metal.KernelId,
+    prompt: metal.KernelId,
+    prompt_bf16: metal.KernelId,
+    prepare: metal.KernelId,
+    prefill: metal.KernelId,
+    prefill_bf16: metal.KernelId,
+    temp: ?metal.MetalBuf = null,
+
+    pub fn load(ctx: metal.MetalCtx) !Q8Projections {
+        return .{
+            .linear = try ctx.getKernel("am_yue2_ar_q8_linear"),
+            .prompt = try ctx.getKernel("am_q8_prompt"),
+            .prompt_bf16 = try ctx.getKernel("am_q8_prompt_bf16"),
+            .prepare = try ctx.getKernel("am_q8_prepare"),
+            .prefill = try ctx.getKernel("am_gemm_f16_f32_nax"),
+            .prefill_bf16 = try ctx.getKernel("am_q8_prefill_bf16"),
+        };
+    }
+
+    pub fn dispatch(kernels: Q8Projections, ctx: metal.MetalCtx, m: u32, n: u32, k: u32, input: *metal.MetalBuf, weight: metal.BufferSlice, out: *metal.MetalBuf, flags: u32, first: usize, bf16_out: bool) !void {
+        const quants = weight.byte_len / 34 * 32;
+        if (m == 0 or n == 0 or (k != 2048 and k != 6144) or
+            first > quants / k or n > quants / k - first or weight.byte_len % 34 != 0 or
+            (m <= 3 and bf16_out) or (m > 3 and n % 64 != 0)) return error.InvalidGemmShape;
+        if (flags & ~residual != 0) return error.InvalidGemmFlags;
+        try validate(.whole(input), try span(m, k, 2), 8);
+        try validate(weight, weight.byte_len, 16);
+        try validate(.whole(out), try span(m, n, if (bf16_out) 2 else 4), 4);
+        const params: Params = .{ .M = m, .N = n, .K = k, .flags = flags };
+        const offset = first * k;
+        ctx.setBuf(input, 0, 0);
+        ctx.setBuf(weight.buf, weight.offset + offset, 1);
+        ctx.setBuf(out, 0, 2);
+        ctx.setBuf(weight.buf, weight.offset + quants + offset / 16, 3);
+        ctx.setBytes(std.mem.asBytes(&params), 4);
+        if (m <= 3) {
+            ctx.dispatchThreadgroups(kernels.linear, .{ (n + 3) / 4, 1, 1 }, .{ 128, 1, 1 });
+        } else if (m <= direct_rows) {
+            ctx.dispatchThreadgroups(if (bf16_out) kernels.prompt_bf16 else kernels.prompt, .{ n / 4, (m + 3) / 4, 1 }, .{ 128, 1, 1 });
+        } else {
+            const temp = kernels.temp orelse return error.GemmSliceOutOfBounds;
+            if (temp.len() < (@as(usize, n) + m) * k * 2) return error.GemmSliceOutOfBounds;
+            ctx.setBuf(&temp, 0, 2);
+            ctx.dispatchThreadgroups(kernels.prepare, .{ n + m, 1, 1 }, .{ 128, 1, 1 });
+            ctx.setBuf(&temp, @as(usize, n) * k * 2, 0);
+            ctx.setBuf(&temp, 0, 1);
+            ctx.setBuf(out, 0, 2);
+            ctx.dispatchThreadgroups(if (bf16_out) kernels.prefill_bf16 else kernels.prefill, .{ n / 64, (m + 63) / 64, 1 }, .{ 128, 1, 1 });
+        }
+    }
+};

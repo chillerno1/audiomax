@@ -244,5 +244,6 @@ inline void am_gemm_glu(device T* input, device T* weights, device T* output,
 #include "sa3_small.metal"
 #include "yue2_common.metal"
 #include "yue2_ar.metal"
+#include "yue2_q8.metal"
 #include "yue2_flow.metal"
 #include "yue2_vae.metal"

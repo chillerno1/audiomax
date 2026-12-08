@@ -78,10 +78,12 @@ const Kernels = struct {
     swiglu: metal.KernelId,
     gate_up: metal.KernelId,
 
-    fn load(ctx: metal.MetalCtx) !Kernels {
+    fn load(ctx: metal.MetalCtx, quantized: bool) !Kernels {
         var self: Kernels = undefined;
-        inline for (comptime std.meta.fieldNames(Kernels)) |field|
-            @field(self, field) = try ctx.getKernel("am_yue2_ar_" ++ field);
+        inline for (comptime std.meta.fieldNames(Kernels)) |field| {
+            const has_q8 = comptime std.mem.eql(u8, field, "embed") or std.mem.eql(u8, field, "qkv") or std.mem.eql(u8, field, "gate_up");
+            @field(self, field) = try ctx.getKernel(if (has_q8 and quantized) "am_yue2_ar_q8_" ++ field else "am_yue2_ar_" ++ field);
+        }
         return self;
     }
 };
@@ -146,6 +148,7 @@ pub const Engine = struct {
     norm_weight: metal.BufferSlice,
     head_weight: metal.BufferSlice,
     kernels: Kernels,
+    q8: ?gemm.Q8Projections,
     nax: gemm.Kernel,
     skinny: gemm.Kernel,
     qkv_nax: gemm.Kernel,
@@ -172,13 +175,15 @@ pub const Engine = struct {
         self.owns_tokenizer = tokenizer == null;
         self.tokenizer = if (tokenizer) |borrowed| borrowed.* else try prompt.Tokenizer.init(allocator, &self.weights.file);
         errdefer if (self.owns_tokenizer) self.tokenizer.deinit();
-        try self.weights.upload(ctx, common.arWeight);
+        const quantized = self.weights.file.get("lm_head.weight").?.dtype == .q8_0;
+        try self.weights.uploadLayout(ctx, common.arWeight, if (quantized) .q8_split else .native);
+        self.q8 = if (quantized) try gemm.Q8Projections.load(ctx) else null;
         const arena = &self.weights.arena.?;
         self.embed_weight = arena.getSlice("model.embed_tokens.weight").?;
         self.norm_weight = arena.getSlice("model.norm.weight").?;
         self.head_weight = arena.getSlice("lm_head.weight").?;
         for (&self.layers, 0..) |*layer, index| layer.* = try Layer.load(arena, index);
-        self.kernels = try .load(ctx);
+        self.kernels = try .load(ctx, quantized);
         self.nax = try .load(ctx, .am_gemm_bf16_f32_nax);
         self.skinny = try .load(ctx, .am_gemm_bf16_f32_decode);
         self.qkv_nax = try .load(ctx, .am_gemm_bf16_nax);
@@ -194,6 +199,7 @@ pub const Engine = struct {
     }
 
     pub fn deinit(self: *Engine) void {
+        if (self.q8) |q8| if (q8.temp) |b| b.deinit();
         self.scratch.deinit();
         self.logits.deinit();
         self.partial.deinit();
@@ -205,6 +211,9 @@ pub const Engine = struct {
     pub fn residentBytes(self: *const Engine) usize {
         var bytes = self.weights.arena.?.buffer.len() + self.logits.len() + self.partial.len();
         inline for (comptime std.meta.fieldNames(Scratch)[1..]) |field| bytes += @field(self.scratch, field).len();
+        if (self.q8) |q8| if (q8.temp) |b| {
+            bytes += b.len();
+        };
         return bytes;
     }
 
@@ -252,6 +261,14 @@ pub const Engine = struct {
             self.scratch.deinit();
             self.scratch = next;
         }
+        if (ids.len > gemm.Q8Projections.direct_rows) if (self.q8) |*q8| {
+            const needed = (hidden + ids.len) * ff_width * 2;
+            if (q8.temp == null or q8.temp.?.len() < needed) {
+                const next = try self.ctx.allocShared(needed);
+                if (q8.temp) |prev| prev.deinit();
+                q8.temp = next;
+            }
+        };
         const s = &self.scratch;
         @memcpy(s.ids.asSlice(u32)[0..ids.len], ids);
         const m: u32 = @intCast(ids.len);
@@ -262,6 +279,7 @@ pub const Engine = struct {
         errdefer ctx.discard();
         ctx.setBuf(&s.ids, 0, 0);
         self.embed_weight.setOn(ctx, 1);
+        if (self.q8 != null) ctx.setBuf(self.embed_weight.buf, self.embed_weight.offset + config.vocab_size * hidden, 3);
         ctx.setBuf(&s.state, 0, 2);
         ctx.dispatchThreadgroups(self.kernels.embed, .{ m, 1, 1 }, .{ thread_count, 1, 1 });
 
@@ -307,8 +325,12 @@ pub const Engine = struct {
         if (window) |w| {
             const output_rows: u32 = if (is_prefill) 1 else m;
             self.norm(m - output_rows, output_rows, self.norm_weight);
-            const weight = try self.head_weight.subslice(@as(usize, w.start) * hidden * 2, @as(usize, w.len()) * hidden * 2);
-            try self.linear(kernel, output_rows, w.len(), hidden, &s.input_bf16, weight, &self.logits, 0);
+            if (self.q8 != null) {
+                try self.q8.?.dispatch(self.ctx, output_rows, w.len(), hidden, &s.input_bf16, self.head_weight, &self.logits, 0, w.start, false);
+            } else {
+                const weight = try self.head_weight.subslice(@as(usize, w.start) * hidden * 2, @as(usize, w.len()) * hidden * 2);
+                try self.linear(kernel, output_rows, w.len(), hidden, &s.input_bf16, weight, &self.logits, 0);
+            }
             output_len = @as(usize, output_rows) * w.len();
         }
         self.last_gpu_ms = try ctx.commitWait();
@@ -319,6 +341,8 @@ pub const Engine = struct {
     }
 
     fn linear(self: *Engine, kernel: gemm.Kernel, m: u32, n: u32, k: u32, input: *metal.MetalBuf, weight: metal.BufferSlice, out: *metal.MetalBuf, flags: u32) !void {
+        if (self.q8 != null)
+            return self.q8.?.dispatch(self.ctx, m, n, k, input, weight, out, flags, 0, kernel.variant == .am_gemm_bf16_nax);
         try gemm.dispatch(self.ctx, kernel, .{ .M = m, .N = n, .K = k, .flags = flags }, .whole(input), weight, .whole(out), null);
     }
 

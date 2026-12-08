@@ -4,6 +4,7 @@ const gguf = @import("../gguf.zig");
 const metal = @import("../metal.zig");
 const prompt = @import("../qwen_bpe.zig");
 
+pub const q8_file = "YuE2-RS-FTW-4.6B-Q8_0.gguf";
 pub const backbone_file = "YuE2-RS-FTW-4.6B-BF16.gguf";
 pub const vae_file = "YuE2-VAE-RS-x3_v1-F32.gguf";
 pub const latent_channels = 64;
@@ -118,6 +119,9 @@ pub fn validateBackbone(file: *const gguf.GgufFile, config: YuE2Config) !void {
     try requireArchitecture(file, "yue2");
     if (!std.meta.eql(config, YuE2Config.checkpoint)) return error.InvalidYue2Config;
     if (file.tensors.count() != 847) return error.InvalidYue2WeightCount;
+    const matrix = (file.get("lm_head.weight") orelse return error.MissingYue2Weight).dtype;
+    if (matrix != .bf16 and matrix != .q8_0) return error.InvalidYue2WeightType;
+    const vector: gguf.DType = if (matrix == .q8_0) .f32 else .bf16;
     const h = config.hidden_size;
     const q = config.num_attention_heads * config.head_dim;
     const kv = config.num_key_value_heads * config.head_dim;
@@ -142,12 +146,12 @@ pub fn validateBackbone(file: *const gguf.GgufFile, config: YuE2Config) !void {
         for (shared_layer_specs) |spec| {
             for ([_][]const u8{ "", "nar_" }) |prefix| {
                 const name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.{s}{s}", .{ layer, prefix, spec[0] });
-                try requireTensor(file, name, .bf16, spec[1]);
+                try requireTensor(file, name, if (spec[1].len == 1) vector else matrix, spec[1]);
             }
         }
         for ([_][]const u8{ "post_attention_layernorm.weight", "nar_pre_mlp_layernorm.weight" }) |suffix| {
             const name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.{s}", .{ layer, suffix });
-            try requireTensor(file, name, .bf16, &.{h});
+            try requireTensor(file, name, vector, &.{h});
         }
     }
     const top_specs = [_]LayerWeight{
@@ -163,7 +167,7 @@ pub fn validateBackbone(file: *const gguf.GgufFile, config: YuE2Config) !void {
         .{ "time_embedder.mlp.2.weight", &.{ h, h } },
         .{ "time_embedder.mlp.2.bias", &.{h} },
     };
-    for (top_specs) |spec| try requireTensor(file, spec[0], .bf16, spec[1]);
+    for (top_specs) |spec| try requireTensor(file, spec[0], if (spec[1].len == 1) vector else matrix, spec[1]);
 }
 
 fn vaeConv(file: *const gguf.GgufFile, prefix: []const u8, shape: [3]usize, bias_channels: ?usize) !void {

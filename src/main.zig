@@ -26,6 +26,7 @@ const help =
     \\  generate accepts up to four --lora ID_OR_PATH[:STRENGTH] flags.
     \\  Directories can also be set with AUDIOMAX_MODELS_DIR and AUDIOMAX_YUE2_DIR.
     \\  generate defaults to stable-audio-3-medium. Run info for model defaults.
+    \\  info, generate, serve accept --yue2-quant auto|bf16|q8_0 (auto prefers BF16).
     \\  generate, verify, bench, serve accept --codec-precision fp32|fast (default fp32).
     \\
 ;
@@ -35,6 +36,7 @@ const Flag = enum {
     @"loras-dir",
     lora,
     @"yue2-dir",
+    @"yue2-quant",
     lyrics,
     cot,
     @"dual-cfg-audio",
@@ -65,7 +67,7 @@ const Flag = enum {
     fn allowed(self: Flag, command: Command) bool {
         return switch (self) {
             .@"models-dir" => true,
-            .@"loras-dir", .@"yue2-dir" => command == .info or command == .generate or command == .serve,
+            .@"loras-dir", .@"yue2-dir", .@"yue2-quant" => command == .info or command == .generate or command == .serve,
             .@"codec-precision" => command != .info,
             .@"golden-dir" => command == .verify,
             .runs, .ledger => command == .bench,
@@ -145,6 +147,7 @@ fn execute(init: std.process.Init) !void {
         return error.InvalidCodecPrecision;
     };
     const dir = params.get(.@"models-dir") orelse models.envModelsDir() orelse "";
+    const quant = std.meta.stringToEnum(@import("yue2_backend.zig").Quant, params.get(.@"yue2-quant") orelse "auto") orelse return error.InvalidYue2Quant;
     const yue2_dir = params.get(.@"yue2-dir") orelse models.envYue2Dir() orelse "";
     if (dir.len == 0 and (command == .bench or command == .verify)) return error.MissingModelsDirectory;
     if (dir.len == 0 and yue2_dir.len == 0 and command != .info) return error.MissingModelsDirectory;
@@ -153,7 +156,7 @@ fn execute(init: std.process.Init) !void {
     const loras_dir = params.get(.@"loras-dir") orelse if (std.c.getenv("AUDIOMAX_LORAS_DIR")) |s| std.mem.span(s) else "";
     var registry: registry_mod.ModelRegistry = .{ .loras_dir = loras_dir };
     var bundles: registry_mod.Bundles = .{};
-    try bundles.discover(&registry, allocator, io, .{ .models_dir = dir, .yue2_dir = yue2_dir, .precision = precision });
+    try bundles.discover(&registry, allocator, io, .{ .models_dir = dir, .yue2_dir = yue2_dir, .yue2_quant = quant, .precision = precision });
 
     if (command == .serve) {
         const cap_mib = try params.int(u64, .@"memory-cap-mib");

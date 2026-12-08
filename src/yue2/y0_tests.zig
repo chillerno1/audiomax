@@ -554,3 +554,29 @@ test "GGUF v3 alignment, scalar widths, arrays, and malformed regions" {
         try testing.expectError(error.InvalidGguf, gguf.GgufFile.open(allocator, path));
     }
 }
+
+test "Q8 GGUF sizes each 32-element block and rejects partial rows" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]u64{ 32, 16 }) |k| {
+        var sample: TestGguf = .{};
+        defer sample.bytes.deinit(allocator);
+        try sample.bytes.appendSlice(allocator, "GGUF");
+        try sample.int(u32, 3);
+        try sample.int(u64, 1);
+        try sample.int(u64, 0);
+        try sample.tensor("matrix", .q8_0, &.{ k, 2 }, 0);
+        const end = std.mem.alignForward(usize, sample.bytes.items.len, 32) + 68;
+        try sample.bytes.appendNTimes(allocator, 0, end - sample.bytes.items.len);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "q.gguf", .data = sample.bytes.items });
+        const path = try tmp.dir.realPathFileAlloc(testing.io, "q.gguf", allocator);
+        defer allocator.free(path);
+        if (k == 32) {
+            var file = try gguf.GgufFile.open(allocator, path);
+            try testing.expectEqual(68, file.get("matrix").?.byte_len);
+            file.deinit();
+            try tmp.dir.writeFile(testing.io, .{ .sub_path = "q.gguf", .data = sample.bytes.items[0 .. end - 1] });
+        }
+        try testing.expectError(error.InvalidGguf, gguf.GgufFile.open(allocator, path));
+    }
+}

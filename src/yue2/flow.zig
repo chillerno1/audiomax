@@ -169,7 +169,8 @@ pub const Engine = struct {
         self.weights = try gguf.GgufWeightBundle.open(allocator, path);
         errdefer self.weights.deinit();
         try common.validateBackbone(&self.weights.file, try common.YuE2Config.parse(allocator, &self.weights.file));
-        try self.weights.upload(ctx, common.flowWeight);
+        const quantized = self.weights.file.get("lm_head.weight").?.dtype == .q8_0;
+        try self.weights.uploadLayout(ctx, common.flowWeight, if (quantized) .dequant_bf16 else .native);
         const arena = &self.weights.arena.?;
         for (&self.layers, 0..) |*layer, index| layer.* = try .load(arena, index);
         self.from_latent = try .load(arena, "vae2llm");

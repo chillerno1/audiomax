@@ -10,6 +10,7 @@ const flow = @import("yue2/flow.zig");
 const sampling = @import("yue2/sampler.zig");
 const vae = @import("yue2/vae.zig");
 
+pub const Quant = enum { auto, bf16, q8_0 };
 pub const Cot = prompt.Cot;
 pub const id = "yue2-rs-ftw-4.6b";
 const checkpoint_dir = "YuE2-RS-FTW-4.6B";
@@ -72,6 +73,7 @@ const Resident = struct {
 pub const Backend = struct {
     location: Location,
     precision: vae.Precision,
+    quant: Quant = .bf16,
     cot: Cot = .full,
     missing: [components.len][]const u8 = undefined,
     missing_count: usize = 0,
@@ -80,17 +82,29 @@ pub const Backend = struct {
     cache_enabled: bool = true,
 
     pub fn discover(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8, yue2_dir: []const u8, precision: vae.Precision) !Backend {
-        if (yue2_dir.len != 0) return probe(allocator, io, precision, .{ .dir = yue2_dir });
-        const nested = try probe(allocator, io, precision, .{ .dir = models_dir, .nested = true });
+        return discoverQuant(allocator, io, models_dir, yue2_dir, precision, .auto);
+    }
+
+    pub fn discoverQuant(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8, yue2_dir: []const u8, precision: vae.Precision, quant: Quant) !Backend {
+        if (quant != .auto) return discoverSelected(allocator, io, models_dir, yue2_dir, precision, quant);
+        const bf = try discoverSelected(allocator, io, models_dir, yue2_dir, precision, .bf16);
+        if (bf.missing_count == 0) return bf;
+        const q8 = try discoverSelected(allocator, io, models_dir, yue2_dir, precision, .q8_0);
+        return if (q8.missing_count < bf.missing_count) q8 else bf;
+    }
+
+    fn discoverSelected(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8, yue2_dir: []const u8, precision: vae.Precision, quant: Quant) !Backend {
+        if (yue2_dir.len != 0) return probe(allocator, io, precision, quant, .{ .dir = yue2_dir });
+        const nested = try probe(allocator, io, precision, quant, .{ .dir = models_dir, .nested = true });
         if (nested.missing_count == 0) return nested;
-        const direct = try probe(allocator, io, precision, .{ .dir = models_dir });
+        const direct = try probe(allocator, io, precision, quant, .{ .dir = models_dir });
         if (direct.missing_count < nested.missing_count) return direct;
         return nested;
     }
 
-    fn probe(allocator: std.mem.Allocator, io: std.Io, precision: vae.Precision, location: Location) !Backend {
-        var self: Backend = .{ .location = location, .precision = precision };
-        for (components) |name| {
+    fn probe(allocator: std.mem.Allocator, io: std.Io, precision: vae.Precision, quant: Quant, location: Location) !Backend {
+        var self: Backend = .{ .location = location, .precision = precision, .quant = quant };
+        for ([_][]const u8{ self.backboneFile(), common.vae_file }) |name| {
             if (location.dir.len != 0) {
                 const path = try location.path(allocator, name);
                 defer allocator.free(path);
@@ -102,6 +116,10 @@ pub const Backend = struct {
             self.missing_count += 1;
         }
         return self;
+    }
+
+    fn backboneFile(self: *const Backend) []const u8 {
+        return if (self.quant == .q8_0) common.q8_file else common.backbone_file;
     }
 
     pub fn backend(self: *Backend) api.AudioBackend {
@@ -138,20 +156,22 @@ pub const Backend = struct {
     fn estimate(ptr: *const anyopaque, request: api.Request) !api.ResourceEstimate {
         const self: *const Backend = @ptrCast(@alignCast(ptr));
         const options = try Options.init(request, describe(ptr), self.cot);
-        return options.resources();
+        return options.resources(self.quant);
     }
 
     fn load(ptr: *anyopaque, ctx: api.Context) !void {
         const self: *Backend = @ptrCast(@alignCast(ptr));
         if (self.loaded != null) return;
         if (self.missing_count != 0) return error.ModelUnavailable;
-        const backbone_path = try self.location.path(ctx.allocator, common.backbone_file);
+        const backbone_path = try self.location.path(ctx.allocator, self.backboneFile());
         errdefer ctx.allocator.free(backbone_path);
         const vae_path = try self.location.path(ctx.allocator, common.vae_file);
         errdefer ctx.allocator.free(vae_path);
         var backbone = try gguf.GgufFile.open(ctx.allocator, backbone_path);
         errdefer backbone.deinit();
         try common.validateBackbone(&backbone, try common.YuE2Config.parse(ctx.allocator, &backbone));
+        if ((backbone.get("lm_head.weight").?.dtype == .q8_0) != (self.quant == .q8_0))
+            return error.InvalidYue2WeightType;
         var decoder = try gguf.GgufFile.open(ctx.allocator, vae_path);
         defer decoder.deinit();
         try common.validateVae(&decoder, try common.VaeConfig.parse(&decoder));
@@ -198,7 +218,7 @@ pub const Backend = struct {
         var seed = request.seed orelse 0;
         if (request.seed == null) ctx.io.random(std.mem.asBytes(&seed));
 
-        const resources = try options.resources();
+        const resources = try options.resources(self.quant);
         const keep_towers = self.cache_enabled and resources.cached_peak_bytes.? <= ctx.metal.workingSetSize();
         if (!keep_towers) self.loaded.?.releaseTowers();
         const job = try ctx.allocator.create(Job);
@@ -242,7 +262,7 @@ const Options = struct {
         return .{ .style = request.prompt, .cot = o.cot orelse cot, .lyrics = lyrics, .seconds = o.seconds orelse defaults.seconds, .steps = steps, .cfg = cfg };
     }
 
-    fn resources(self: Options) !api.ResourceEstimate {
+    fn resources(self: Options, quant: Quant) !api.ResourceEstimate {
         const tokens = try ar.musicTokenCap(self.seconds, 0);
         const branches = prompt.activeCfgMode(self.lyrics, self.cfg.audio, self.cfg.lyrics).branches().len;
         // One token per ASCII byte bounds BPE. For normalized Unicode use the
@@ -259,7 +279,7 @@ const Options = struct {
 
         // Rounded tower sizes for the validated checkpoint schemas. AR scratch
         // includes overlapping prefill buffers during growth. Flow retains C.
-        const ar_weights: u64 = 5120 << 20;
+        const ar_weights: u64 = if (quant == .q8_0) 2720 << 20 else 5120 << 20;
         const flow_weights: u64 = 3700 << 20;
         const vae_weights: u64 = 800 << 20;
         const ar_peak = ar_weights + (64 << 20) + kv_row_bytes * @max(score_rows, branches * music_rows);

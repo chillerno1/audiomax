@@ -137,6 +137,8 @@ To regenerate adapter parity fixtures, run `scripts/gen_lora_golden.py --sa3-mlx
 - `GET /v1/audio/jobs/{id}/result` — completed `audio/wav` download + `X-AudioMax-*` headers
 - `DELETE /v1/audio/jobs/{id}` — idempotent cancellation at the next safe step/chunk boundary
 
+Select the YuE2 backbone with `--yue2-quant auto|bf16|q8_0` on `info`, `generate`, or `serve`. The default `auto` prefers `YuE2-RS-FTW-4.6B-BF16.gguf` and falls back to `YuE2-RS-FTW-4.6B-Q8_0.gguf`. Q8_0 keeps AR matrices quantized and expands Sound Flow matrices to BF16 once when loading that tower.
+
 YuE2 accepts `"options":{"cot":"full"}` on `POST /v1/jobs` and `POST /v1/audio/generate`. Use `full` for a chord-annotated score, `melody` for a melody-only score, or `off` to generate codec tokens directly. Omitted `cot` uses the backend default (`full`). For YuE2, `--codec-precision fast` uses FP16 residual convolution operands with FP32 accumulation. The default codec precision is `fp32`.
 
 ```sh

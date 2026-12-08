@@ -474,6 +474,20 @@ test "YuE2 discovery probes nested and direct directories and validates componen
     probe = try yue2.Backend.discover(allocator, io, direct, "", .fp32);
     try testing.expect(probe.backend().describe().available);
 
+    try nested.writeFile(io, .{ .sub_path = yue2_common.q8_file, .data = "fixture" });
+    probe = try yue2.Backend.discover(allocator, io, root, "", .fp32);
+    try testing.expectEqual(yue2.Quant.bf16, probe.quant);
+    probe = try yue2.Backend.discoverQuant(allocator, io, root, "", .fp32, .q8_0);
+    try testing.expect(probe.backend().describe().available);
+    try testing.expectEqual(yue2.Quant.q8_0, probe.quant);
+    try nested.deleteFile(io, yue2_common.backbone_file);
+    probe = try yue2.Backend.discover(allocator, io, root, "", .fp32);
+    try testing.expect(probe.backend().describe().available);
+    try testing.expectEqual(yue2.Quant.q8_0, probe.quant);
+    probe = try yue2.Backend.discoverQuant(allocator, io, root, "", .fp32, .bf16);
+    try testing.expect(!probe.backend().describe().available);
+    try testing.expectEqualStrings(yue2_common.backbone_file, probe.backend().describe().missing_components[0]);
+
     try tmp.dir.createDir(io, yue2_common.backbone_file, .default_dir);
     probe = try yue2.Backend.discover(allocator, io, root, root, .fp32);
     const descriptor = probe.backend().describe();

@@ -109,7 +109,7 @@ pub const MetalCtx = struct {
         am_metal_barrier(self.handle);
     }
 
-    pub fn setBuf(self: MetalCtx, buf: ?*MetalBuf, offset: usize, slot: u32) void {
+    pub fn setBuf(self: MetalCtx, buf: ?*const MetalBuf, offset: usize, slot: u32) void {
         am_metal_set_buf(self.handle, if (buf) |b| b.handle else null, offset, slot);
     }
 

@@ -115,6 +115,7 @@ pub const ModelRegistry = struct {
 
 pub const DiscoveryConfig = struct {
     models_dir: []const u8 = "",
+    yue2_quant: yue2.Quant = .auto,
     yue2_dir: []const u8 = "",
     precision: Precision = .fp32,
 };
@@ -128,7 +129,7 @@ pub const Bundles = struct {
         self.storage = .{
             try sa3.Backend.discover(allocator, io, config.models_dir, config.precision),
             try sa3_small.Backend.discover(allocator, io, config.models_dir, config.precision),
-            try yue2.Backend.discover(allocator, io, config.models_dir, config.yue2_dir, config.precision),
+            try yue2.Backend.discoverQuant(allocator, io, config.models_dir, config.yue2_dir, config.precision, config.yue2_quant),
         };
         inline for (&self.storage) |*model| try registry.add(model.backend());
     }

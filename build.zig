@@ -60,6 +60,7 @@ pub fn build(b: *std.Build) void {
         .{ "test-sa3-small", "Run Small-Music schema, parity and lifecycle tests", "src/sa3_small_tests.zig" },
         .{ "test-integration", "Run the multi-model HTTP and job runner integration tests", "src/server_tests.zig" },
         .{ "test-yue2-y0", "Run YuE2 shared foundation tests", "src/yue2/y0_tests.zig" },
+        .{ "test-yue2-q8", "Run YuE2 Q8 projection and upload parity tests", "src/yue2/q8_tests.zig" },
         .{ "test-yue2-ar", "Run YuE2 autoregressive track tests", "src/yue2/ar_tests.zig" },
         .{ "test-yue2-flow", "Run YuE2 Sound Flow track tests", "src/yue2/flow_tests.zig" },
         .{ "test-yue2-vae", "Run YuE2 VAE track tests", "src/yue2/vae_tests.zig" },
