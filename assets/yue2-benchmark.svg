@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 576" width="920" height="576" role="img" aria-label="audiomax YuE2-RS-FTW-4.6B Apple M5 Ultra Benchmark">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#090c10"/>
+    </linearGradient>
+    <linearGradient id="scoreBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="musicBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>
+    <linearGradient id="flowBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="vaeBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="920" height="576" rx="14" fill="url(#bgGrad)" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="38" fill="#f0f6fc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="19" font-weight="700">audiomax — YuE2-RS-FTW-4.6B Apple M5 Ultra Optimization</text>
+  <text x="28" y="58" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">48 kHz Stereo Lyrics-to-Song · 38-Layer Dual-CFG AR (2.4/1.6) + Sound Flow + SnakeBeta VAE · Native Q8_0 &amp; BF16</text>
+
+  <!-- 4 KPI Cards -->
+  <g transform="translate(28, 76)">
+    <rect width="204" height="82" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="16" y="24" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">30s FULL COT (WARM)</text>
+    <text x="16" y="52" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">10.49 s</text>
+    <text x="16" y="70" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">2.86× RT · 1.92× faster</text>
+  </g>
+  <g transform="translate(248, 76)">
+    <rect width="204" height="82" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="16" y="24" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">30s COT OFF (WARM)</text>
+    <text x="16" y="52" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">6.09 s</text>
+    <text x="16" y="70" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">4.92× RT · 2.22× faster</text>
+  </g>
+  <g transform="translate(468, 76)">
+    <rect width="204" height="82" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="16" y="24" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">30s DRAFT (24 STEPS)</text>
+    <text x="16" y="52" fill="#60a5fa" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">5.03 s</text>
+    <text x="16" y="70" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">5.97× RT · 2.68× faster</text>
+  </g>
+  <g transform="translate(688, 76)">
+    <rect width="204" height="82" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="16" y="24" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">120s SONG (WARM)</text>
+    <text x="16" y="52" fill="#c084fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">27.38 s</text>
+    <text x="16" y="70" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">4.38× RT · 6.70 GiB</text>
+  </g>
+
+  <!-- Main Panel: 30s End-to-End Progression -->
+  <g transform="translate(28, 174)">
+    <rect width="864" height="248" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="18" y="26" fill="#f0f6fc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="13.5" font-weight="600">30s Stereo Generation — Stage Breakdown (Lower is Better · Scale 0–21 s)</text>
+
+    <!-- Legend -->
+    <g transform="translate(544, 15)" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="11" fill="#8b949e">
+      <rect x="0" y="0" width="10" height="10" rx="2" fill="url(#scoreBar)"/>
+      <text x="15" y="9">AR Score</text>
+      <rect x="74" y="0" width="10" height="10" rx="2" fill="url(#musicBar)"/>
+      <text x="89" y="9">AR Music</text>
+      <rect x="154" y="0" width="10" height="10" rx="2" fill="url(#flowBar)"/>
+      <text x="169" y="9">Sound Flow</text>
+      <rect x="244" y="0" width="10" height="10" rx="2" fill="url(#vaeBar)"/>
+      <text x="259" y="9">VAE</text>
+    </g>
+
+    <!-- Bar layout: label x=18, track x=232 width=476 (scale: 21s = 476px -> 22.667 px/s), stat x=846 -->
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">
+      <!-- Row 1: Baseline Full CoT (6.68, 9.51, 3.30, 0.61 -> 20.10s) -->
+      <text x="18" y="61" fill="#c9d1d9">Baseline · Full CoT (BF16)</text>
+      <rect x="232" y="47" width="476" height="20" rx="4" fill="#21262d"/>
+      <rect x="232" y="47" width="151.4" height="20" rx="3" fill="url(#scoreBar)"/>
+      <rect x="383.4" y="47" width="215.6" height="20" fill="url(#musicBar)"/>
+      <rect x="599.0" y="47" width="74.8" height="20" fill="url(#flowBar)"/>
+      <rect x="673.8" y="47" width="13.8" height="20" rx="2" fill="url(#vaeBar)"/>
+      <text x="308" y="61" fill="#ffffff" font-size="10.5" font-weight="700" text-anchor="middle">6.7</text>
+      <text x="491" y="61" fill="#042f2e" font-size="10.5" font-weight="700" text-anchor="middle">9.5</text>
+      <text x="636" y="61" fill="#1c1917" font-size="10.5" font-weight="700" text-anchor="middle">3.3</text>
+      <text x="846" y="61" fill="#c9d1d9" text-anchor="end">20.10 s · 1.49×</text>
+
+      <!-- Row 2: BF16 Opt Full CoT (5.07, 5.57, 2.37, 0.13 -> 13.14s) -->
+      <text x="18" y="92" fill="#c9d1d9">Optimized BF16 · Full CoT</text>
+      <rect x="232" y="78" width="476" height="20" rx="4" fill="#21262d"/>
+      <rect x="232" y="78" width="114.9" height="20" rx="3" fill="url(#scoreBar)"/>
+      <rect x="346.9" y="78" width="126.3" height="20" fill="url(#musicBar)"/>
+      <rect x="473.2" y="78" width="53.7" height="20" fill="url(#flowBar)"/>
+      <rect x="526.9" y="78" width="2.9" height="20" fill="url(#vaeBar)"/>
+      <text x="289" y="92" fill="#ffffff" font-size="10.5" font-weight="700" text-anchor="middle">5.1</text>
+      <text x="410" y="92" fill="#042f2e" font-size="10.5" font-weight="700" text-anchor="middle">5.6</text>
+      <text x="500" y="92" fill="#1c1917" font-size="10.5" font-weight="700" text-anchor="middle">2.4</text>
+      <text x="846" y="92" fill="#c9d1d9" text-anchor="end">13.14 s · 2.28×</text>
+
+      <!-- Row 3: Q8_0 Full CoT (3.71, 4.29, 2.37, 0.11 -> 10.49s) -->
+      <text x="18" y="123" fill="#f0f6fc" font-weight="700">Native Q8_0 · Full CoT</text>
+      <rect x="232" y="109" width="476" height="20" rx="4" fill="#21262d"/>
+      <rect x="232" y="109" width="84.1" height="20" rx="3" fill="url(#scoreBar)"/>
+      <rect x="316.1" y="109" width="97.2" height="20" fill="url(#musicBar)"/>
+      <rect x="413.3" y="109" width="53.7" height="20" fill="url(#flowBar)"/>
+      <rect x="467.0" y="109" width="2.5" height="20" fill="url(#vaeBar)"/>
+      <text x="274" y="123" fill="#ffffff" font-size="10.5" font-weight="700" text-anchor="middle">3.7</text>
+      <text x="365" y="123" fill="#042f2e" font-size="10.5" font-weight="700" text-anchor="middle">4.3</text>
+      <text x="440" y="123" fill="#1c1917" font-size="10.5" font-weight="700" text-anchor="middle">2.4</text>
+      <text x="846" y="123" fill="#2dd4bf" font-weight="700" text-anchor="end">10.49 s · 2.86×</text>
+
+      <line x1="18" y1="142" x2="846" y2="142" stroke="#30363d" stroke-dasharray="3 3"/>
+
+      <!-- Row 4: Baseline CoT Off (0, 9.22, 3.13, 1.14 -> 13.50s) -->
+      <text x="18" y="167" fill="#c9d1d9">Baseline · CoT Off (CLI)</text>
+      <rect x="232" y="153" width="476" height="20" rx="4" fill="#21262d"/>
+      <rect x="232" y="153" width="209.0" height="20" rx="3" fill="url(#musicBar)"/>
+      <rect x="441.0" y="153" width="70.9" height="20" fill="url(#flowBar)"/>
+      <rect x="511.9" y="153" width="25.8" height="20" rx="2" fill="url(#vaeBar)"/>
+      <text x="336" y="167" fill="#042f2e" font-size="10.5" font-weight="700" text-anchor="middle">9.2</text>
+      <text x="476" y="167" fill="#1c1917" font-size="10.5" font-weight="700" text-anchor="middle">3.1</text>
+      <text x="846" y="167" fill="#c9d1d9" text-anchor="end">13.50 s · 2.22×</text>
+
+      <!-- Row 5: Q8_0 CoT Off Warm (0, 3.77, 2.21, 0.11 -> 6.09s) -->
+      <text x="18" y="198" fill="#f0f6fc" font-weight="700">Native Q8_0 · CoT Off</text>
+      <rect x="232" y="184" width="476" height="20" rx="4" fill="#21262d"/>
+      <rect x="232" y="184" width="85.5" height="20" rx="3" fill="url(#musicBar)"/>
+      <rect x="317.5" y="184" width="50.1" height="20" fill="url(#flowBar)"/>
+      <rect x="367.6" y="184" width="2.5" height="20" fill="url(#vaeBar)"/>
+      <text x="275" y="198" fill="#042f2e" font-size="10.5" font-weight="700" text-anchor="middle">3.8</text>
+      <text x="343" y="198" fill="#1c1917" font-size="10.5" font-weight="700" text-anchor="middle">2.2</text>
+      <text x="846" y="198" fill="#2dd4bf" font-weight="700" text-anchor="end">6.09 s · 4.92×</text>
+
+      <!-- Row 6: Q8_0 Draft 24-step (0, 3.78, 1.14, 0.11 -> 5.03s) -->
+      <text x="18" y="229" fill="#f0f6fc" font-weight="700">Native Q8_0 · 24 Steps</text>
+      <rect x="232" y="215" width="476" height="20" rx="4" fill="#21262d"/>
+      <rect x="232" y="215" width="85.7" height="20" rx="3" fill="url(#musicBar)"/>
+      <rect x="317.7" y="215" width="25.8" height="20" fill="url(#flowBar)"/>
+      <rect x="343.5" y="215" width="2.5" height="20" fill="url(#vaeBar)"/>
+      <text x="275" y="229" fill="#042f2e" font-size="10.5" font-weight="700" text-anchor="middle">3.8</text>
+      <text x="846" y="229" fill="#60a5fa" font-weight="700" text-anchor="end">5.03 s · 5.97×</text>
+    </g>
+  </g>
+
+  <!-- Bottom Left: AR 3-Stream Decode -->
+  <g transform="translate(28, 438)">
+    <rect width="424" height="118" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="18" y="24" fill="#f0f6fc" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="13" font-weight="600">AR 3-Stream Decode (1,500 KV Rows)</text>
+    <text x="406" y="24" fill="#8b949e" font-family="ui-monospace, monospace" font-size="11" text-anchor="end">Higher is better</text>
+
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">
+      <text x="18" y="54" fill="#c9d1d9">Baseline BF16</text>
+      <rect x="132" y="42" width="166" height="15" rx="3" fill="#21262d"/>
+      <rect x="132" y="42" width="66.6" height="15" rx="3" fill="#6e7681"/>
+      <text x="406" y="54" fill="#c9d1d9" text-anchor="end">84.3 tok/s</text>
+
+      <text x="18" y="80" fill="#c9d1d9">Optimized BF16</text>
+      <rect x="132" y="68" width="166" height="15" rx="3" fill="#21262d"/>
+      <rect x="132" y="68" width="116.6" height="15" rx="3" fill="url(#scoreBar)"/>
+      <text x="406" y="80" fill="#60a5fa" text-anchor="end">147.5 tok/s</text>
+
+      <text x="18" y="106" fill="#f0f6fc" font-weight="700">Native Q8_0</text>
+      <rect x="132" y="94" width="166" height="15" rx="3" fill="#21262d"/>
+      <rect x="132" y="94" width="156.0" height="15" rx="3" fill="url(#musicBar)"/>
+      <text x="406" y="106" fill="#2dd4bf" font-weight="700" text-anchor="end">197.3 tok/s</text>
+    </g>
+  </g>
+
+  <!-- Bottom Right: Kernel Highlights -->
+  <g transform="translate(468, 438)">
+    <rect width="424" height="118" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="18" y="24" fill="#f0f6fc" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="13" font-weight="600">Metal 4.0 Kernel Speedups (Apple M5 Ultra)</text>
+    <text x="406" y="24" fill="#8b949e" font-family="ui-monospace, monospace" font-size="11" text-anchor="end">Verified parity</text>
+
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">
+      <text x="18" y="54" fill="#c9d1d9">Sound Flow 120s step</text>
+      <text x="406" y="54" fill="#fbbf24" font-weight="700" text-anchor="end">316.9 → 235.8 ms (bit-exact)</text>
+
+      <text x="18" y="80" fill="#c9d1d9">VAE 120s GPU decode</text>
+      <text x="406" y="80" fill="#c084fc" font-weight="700" text-anchor="end">1,273 → 358 ms (3.56×)</text>
+
+      <text x="18" y="106" fill="#c9d1d9">Warm tower init / RAM</text>
+      <text x="406" y="106" fill="#2dd4bf" font-weight="700" text-anchor="end">1,320 → 0 ms · 6.70 GiB</text>
+    </g>
+  </g>
+</svg>
