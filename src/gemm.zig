@@ -16,12 +16,13 @@ pub const Variant = enum {
     am_gemm_f32,
     am_gemm_bf16_nax,
     am_gemm_bf16_f32_nax,
+    am_gemm_bf16_f32_nax_wide,
     am_gemm_bf16_decode,
     am_gemm_bf16_f32_decode,
 
     pub fn isBf16(self: Variant) bool {
         return switch (self) {
-            .am_gemm_bf16_nax, .am_gemm_bf16_f32_nax, .am_gemm_bf16_decode, .am_gemm_bf16_f32_decode => true,
+            .am_gemm_bf16_nax, .am_gemm_bf16_f32_nax_wide, .am_gemm_bf16_f32_nax, .am_gemm_bf16_decode, .am_gemm_bf16_f32_decode => true,
             else => false,
         };
     }
@@ -36,7 +37,7 @@ pub const Variant = enum {
 
     fn outputSize(self: Variant) usize {
         return switch (self) {
-            .am_gemm_f16_f32_nax, .am_gemm_bf16_f32_nax, .am_gemm_bf16_f32_decode => @sizeOf(f32),
+            .am_gemm_f16_f32_nax, .am_gemm_bf16_f32_nax_wide, .am_gemm_bf16_f32_nax, .am_gemm_bf16_f32_decode => @sizeOf(f32),
             else => self.inputSize(),
         };
     }
@@ -98,8 +99,9 @@ pub fn dispatch(ctx: metal.MetalCtx, kernel: Kernel, p: Params, a: metal.BufferS
         ctx.dispatchThreadgroups(kernel.id, .{ std.math.divCeil(u32, p.N, cols) catch unreachable, 1, 1 }, .{ cols * 32, 1, 1 });
         return;
     }
+    const tile_n: u32 = if (kernel.variant == .am_gemm_bf16_f32_nax_wide) 128 else 64;
     const tile_m: u32 = if (kernel.variant == .am_gemm_f16_nax_short) 32 else 64;
-    ctx.dispatchThreadgroups(kernel.id, .{ std.math.divCeil(u32, p.N, 64) catch unreachable, std.math.divCeil(u32, p.M, tile_m) catch unreachable, 1 }, .{ 128, 1, 1 });
+    ctx.dispatchThreadgroups(kernel.id, .{ std.math.divCeil(u32, p.N, tile_n) catch unreachable, std.math.divCeil(u32, p.M, tile_m) catch unreachable, 1 }, .{ 128, 1, 1 });
 }
 
 pub fn tflops(p: Params, gpu_ms: f64) f64 {

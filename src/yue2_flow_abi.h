@@ -5,7 +5,6 @@
 
 #define AM_YUE2_FLOW_TIME_FEATURES 256u
 #define AM_YUE2_FLOW_QUERIES_PER_SIMD 16u
-#define AM_YUE2_FLOW_ATTN_SIMDS 4u
 
 typedef struct {
     unsigned int rows;

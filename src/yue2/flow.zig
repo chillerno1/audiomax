@@ -59,12 +59,12 @@ const BiasedLinear = struct {
 };
 
 const Kernels = struct {
+    qkv: metal.KernelId,
     positions: metal.KernelId,
     silu: metal.KernelId,
     condition: metal.KernelId,
     rope: metal.KernelId,
     attention: metal.KernelId,
-    swiglu: metal.KernelId,
 
     fn load(ctx: metal.MetalCtx) !Kernels {
         var self: Kernels = undefined;
@@ -99,10 +99,9 @@ const Scratch = struct {
     time_input: metal.MetalBuf,
     frame_input: metal.MetalBuf,
     output: metal.MetalBuf,
-    // Attention borrows gate for the BF16 projections and up for the
-    // F16 head-major outputs. Both lifetimes end at the attention dispatch.
-    gate: metal.MetalBuf,
-    up: metal.MetalBuf,
+    // After attention, the normalized MLP input reuses the projected QKV workspace.
+    projected: metal.MetalBuf,
+    rotated: metal.MetalBuf,
 
     fn init(ctx: metal.MetalCtx, rows: usize) !Scratch {
         const sizes = .{
@@ -113,8 +112,8 @@ const Scratch = struct {
             .time_input = hidden * @sizeOf(u16),
             .frame_input = rows * latent * @sizeOf(u16),
             .output = rows * latent * @sizeOf(f32),
-            .gate = rows * ff_width * @sizeOf(f32),
-            .up = rows * ff_width * @sizeOf(f32),
+            .projected = rows * (hidden + 2 * kv_width) * @sizeOf(u16),
+            .rotated = rows * (hidden + 2 * kv_width) * @sizeOf(u16),
         };
         var result: Scratch = undefined;
         var initialized: usize = 0;
@@ -158,7 +157,8 @@ pub const Engine = struct {
     kernels: Kernels,
     nax: gemm.Kernel,
     skinny: gemm.Kernel,
-    qkv_nax: gemm.Kernel,
+    swiglu: metal.KernelId,
+    swiglu_skinny: metal.KernelId,
     qkv_skinny: gemm.Kernel,
 
     pub fn init(allocator: std.mem.Allocator, ctx: metal.MetalCtx, path: []const u8) !*Engine {
@@ -179,9 +179,10 @@ pub const Engine = struct {
         self.norm_weight = arena.getSlice("model.norm.weight") orelse return error.MissingYue2Weight;
         self.norm_kernel = try ctx.getKernel("am_yue2_ar_norm");
         self.kernels = try .load(ctx);
-        self.nax = try .load(ctx, .am_gemm_bf16_f32_nax);
+        self.nax = try .load(ctx, .am_gemm_bf16_f32_nax_wide);
         self.skinny = try .load(ctx, .am_gemm_bf16_f32_decode);
-        self.qkv_nax = try .load(ctx, .am_gemm_bf16_nax);
+        self.swiglu = try ctx.getKernel("am_gemm_bf16_swiglu");
+        self.swiglu_skinny = try ctx.getKernel("am_yue2_ar_gate_up");
         self.qkv_skinny = try .load(ctx, .am_gemm_bf16_decode);
         return self;
     }
@@ -211,11 +212,30 @@ pub const Engine = struct {
         try gemm.dispatch(self.ctx, kernel, .{ .M = rows, .N = n, .K = k, .flags = flags }, .whole(input), weight, out, bias);
     }
 
-    fn norm(self: *const Engine, s: *Scratch, rows: u32, weight: metal.BufferSlice) void {
+    fn norm(self: *const Engine, s: *Scratch, rows: u32, weight: metal.BufferSlice, out: *metal.MetalBuf) void {
         self.ctx.setBuf(&s.state, 0, 0);
         weight.setOn(self.ctx, 1);
-        self.ctx.setBuf(&s.packed_input, 0, 2);
+        self.ctx.setBuf(out, 0, 2);
         self.ctx.dispatchThreadgroups(self.norm_kernel, .{ rows, 1, 1 }, threads);
+    }
+
+    fn projectQkv(self: *const Engine, input: *metal.MetalBuf, out: Qkv, layer: Layer, rows: u32) !void {
+        if (rows < 4) {
+            try self.linear(self.qkv_skinny, rows, hidden, hidden, input, layer.q, out.q, 0, null);
+            try self.linear(self.qkv_skinny, rows, kv_width, hidden, input, layer.k, out.k, 0, null);
+            try self.linear(self.qkv_skinny, rows, kv_width, hidden, input, layer.v, out.v, 0, null);
+            return;
+        }
+        const ctx = self.ctx;
+        ctx.setBuf(input, 0, 0);
+        layer.q.setOn(ctx, 1);
+        layer.k.setOn(ctx, 2);
+        layer.v.setOn(ctx, 3);
+        out.q.setOn(ctx, 4);
+        out.k.setOn(ctx, 5);
+        out.v.setOn(ctx, 6);
+        ctx.setBytes(std.mem.asBytes(&rows), 7);
+        ctx.dispatchThreadgroups(self.kernels.qkv, .{ (hidden + 2 * kv_width) / 64, (rows + 63) / 64, 1 }, threads);
     }
 
     fn attention(
@@ -238,19 +258,19 @@ pub const Engine = struct {
         rotated.k.setOn(ctx, 6);
         rotated.v.setOn(ctx, 7);
         ctx.setBytes(std.mem.asBytes(&p), 8);
-        ctx.dispatchThreadgroups(self.kernels.rope, .{ q_heads + kv_heads, p.rows, 1 }, .{ 32, 1, 1 });
+        ctx.dispatchThreadgroups(self.kernels.rope, .{ q_heads + kv_heads, (p.rows + 3) / 4, 1 }, threads);
 
         const offset = index * ar_kv.capacity_rows * ar_kv.rowBytes();
-        const queries_per_group = abi.AM_YUE2_FLOW_QUERIES_PER_SIMD * abi.AM_YUE2_FLOW_ATTN_SIMDS;
+        const queries_per_group = abi.AM_YUE2_FLOW_QUERIES_PER_SIMD;
         rotated.q.setOn(ctx, 0);
-        // The bridge reads only the handles and the kernel declares these inputs const.
+        // The bridge takes mutable handles for these read-only prefix bindings.
         ctx.setBuf(@constCast(&ar_kv.k), offset, 1);
         ctx.setBuf(@constCast(&ar_kv.v), offset, 2);
         rotated.k.setOn(ctx, 3);
         rotated.v.setOn(ctx, 4);
         ctx.setBuf(packed_input, 0, 5);
         ctx.setBytes(std.mem.asBytes(&p), 6);
-        ctx.dispatchThreadgroups(self.kernels.attention, .{ std.math.divCeil(u32, 2 * p.rows, queries_per_group) catch unreachable, kv_heads, 1 }, threads);
+        ctx.dispatchThreadgroups(self.kernels.attention, .{ std.math.divCeil(u32, 2 * p.rows, queries_per_group) catch unreachable, kv_heads, 1 }, .{ 32, 1, 1 });
     }
 };
 
@@ -370,7 +390,6 @@ pub const FlowSession = struct {
         const rows: u32 = @intCast(self.frames + 2);
         const p: abi.AMYue2FlowAttention = .{ .rows = rows, .prefix_rows = @intCast(self.ar_kv.used_rows) };
         const kernel = if (rows < 4) e.skinny else e.nax;
-        const qkv_kernel = if (rows < 4) e.qkv_skinny else e.qkv_nax;
 
         const frame_input = s.frame_input.asSlice(u16);
         @memset(frame_input[0..latent], 0);
@@ -400,26 +419,28 @@ pub const FlowSession = struct {
         ctx.setBuf(&s.time_hidden, 0, 2);
         ctx.dispatchThreadgroups(e.kernels.condition, .{ rows, 1, 1 }, threads);
 
-        const projected = Qkv.view(&s.gate, rows);
-        const rotated = Qkv.view(&s.up, rows);
+        const projected = Qkv.view(&s.projected, rows);
+        const rotated = Qkv.view(&s.rotated, rows);
         for (e.layers, 0..) |layer, index| {
-            e.norm(s, rows, layer.input_norm);
-            try e.linear(qkv_kernel, rows, hidden, hidden, &s.packed_input, layer.q, projected.q, 0, null);
-            try e.linear(qkv_kernel, rows, kv_width, hidden, &s.packed_input, layer.k, projected.k, 0, null);
-            try e.linear(qkv_kernel, rows, kv_width, hidden, &s.packed_input, layer.v, projected.v, 0, null);
+            e.norm(s, rows, layer.input_norm, &s.packed_input);
+            try e.projectQkv(&s.packed_input, projected, layer, rows);
             e.attention(projected, rotated, &s.packed_input, self.ar_kv, layer, index, p);
             try e.linear(kernel, rows, hidden, hidden, &s.packed_input, layer.o, .whole(&s.state), gemm.residual, null);
-            e.norm(s, rows, layer.mlp_norm);
-            try e.linear(kernel, rows, ff_width, hidden, &s.packed_input, layer.gate, .whole(&s.gate), 0, null);
-            try e.linear(kernel, rows, ff_width, hidden, &s.packed_input, layer.up, .whole(&s.up), 0, null);
-            ctx.setBuf(&s.gate, 0, 0);
-            ctx.setBuf(&s.up, 0, 1);
-            ctx.setBuf(&s.packed_input, 0, 2);
-            ctx.dispatchThreadgroups(e.kernels.swiglu, .{ rows, 1, 1 }, threads);
+            e.norm(s, rows, layer.mlp_norm, &s.projected);
+            ctx.setBuf(&s.projected, 0, 0);
+            layer.gate.setOn(ctx, 1);
+            layer.up.setOn(ctx, 2);
+            ctx.setBuf(&s.packed_input, 0, 3);
+            ctx.setBytes(std.mem.asBytes(&rows), 4);
+            if (rows < 4) {
+                ctx.dispatchThreadgroups(e.swiglu_skinny, .{ ff_width / 4, 1, 1 }, threads);
+            } else {
+                ctx.dispatchThreadgroups(e.swiglu, .{ ff_width / 64, (rows + 63) / 64, 1 }, threads);
+            }
             try e.linear(kernel, rows, hidden, ff_width, &s.packed_input, layer.down, .whole(&s.state), gemm.residual, null);
         }
 
-        e.norm(s, rows, e.norm_weight);
+        e.norm(s, rows, e.norm_weight, &s.packed_input);
         try e.linear(kernel, rows, latent, hidden, &s.packed_input, e.to_latent.weight, .whole(&s.output), 0, e.to_latent.bias);
         self.last_gpu_ms = try ctx.commitWait();
         return s.output.asSlice(f32)[latent..][0..x.len];

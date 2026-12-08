@@ -7,13 +7,13 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-template <typename T, typename Out, bool Residual = false, uint Rows = 32, uint Step = 64>
+template <typename T, typename Out, bool Residual = false, uint Rows = 32, uint Step = 64, uint Cols = 32>
 inline void am_gemm_mpp(
     device T* A, device T* B, device Out* C, const device void* bias,
-    constant AMGemmParams& p, uint2 group, uint simd
+    AMGemmParams p, uint2 group, uint simd
 ) {
     constexpr uint step = Step;
-    constexpr uint cols = 32;
+    constexpr uint cols = Cols;
     const uint m = group.y * (2 * Rows) + (simd >> 1) * Rows;
     const uint n = group.x * (2 * cols) + (simd & 1) * cols;
     if (m >= p.M || n >= p.N) return;
@@ -93,6 +93,12 @@ AM_MPP_KERNEL(am_gemm_bf16_nax, bfloat, bfloat, false, 32, 64)
 AM_MPP_KERNEL(am_gemm_bf16_f32_nax, bfloat, float, false, 32, 64)
 
 #undef AM_MPP_KERNEL
+
+kernel void am_gemm_bf16_f32_nax_wide(device bfloat* a [[buffer(0)]], device bfloat* b [[buffer(1)]],
+    device float* c [[buffer(2)]], const device void* bias [[buffer(3)]], constant AMGemmParams& p [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]]) {
+    am_gemm_mpp<bfloat, float, false, 32, 128, 64>(a, b, c, bias, p, group, simd);
+}
 
 // The AR hidden-width projections have aligned rows of 512 bfloat4s.
 template <uint Rows>
