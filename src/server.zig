@@ -133,7 +133,7 @@ fn route(runner: *JobRunner, request: *Request) !void {
             });
         }
     }
-    if (request.head.method == .POST and eql(u8, path, "/v1/audio/generate"))
+    if (request.head.method == .POST and (eql(u8, path, "/v1/audio/generate") or eql(u8, path, "/v1/jobs")))
         return generate(runner, request, syncRequested(request, query));
     if (std.mem.startsWith(u8, path, job_prefix)) {
         var parts = std.mem.splitScalar(u8, path[job_prefix.len..], '/');
@@ -182,6 +182,7 @@ const JsonOptions = struct {
     inpaint_start: ?f64 = null,
     inpaint_end: ?f64 = null,
     lyrics: ?[]const u8 = null,
+    cot: ?[]const u8 = null,
     dual_cfg: ?api.DualCfg = null,
     loras: ?[]const api.LoraSpec = null,
 };
@@ -205,6 +206,7 @@ const JsonRequest = struct {
     inpaint_start: ?f64 = null,
     inpaint_end: ?f64 = null,
     lyrics: ?[]const u8 = null,
+    cot: ?[]const u8 = null,
     dual_cfg: ?api.DualCfg = null,
     loras: ?[]const api.LoraSpec = null,
 };
@@ -231,6 +233,8 @@ fn decodeRequest(allocator: Allocator, body: []const u8) !api.Request {
     inline for (@typeInfo(api.Options).@"struct".field_names) |field| {
         @field(request.options, field) = if (comptime eql(u8, field, "init_audio") or eql(u8, field, "inpaint_audio"))
             try decodeAudio(allocator, @field(input.options, field ++ "_b64"))
+        else if (comptime eql(u8, field, "cot"))
+            if (input.options.cot) |cot| std.meta.stringToEnum(api.Cot, cot) orelse return error.InvalidCot else null
         else if (comptime eql(u8, field, "loras")) input.options.loras orelse &.{} else @field(input.options, field);
     }
     return request;

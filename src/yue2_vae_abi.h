@@ -4,6 +4,7 @@
 typedef struct AMVaeRows {
     unsigned int rows;
     unsigned int width;
+    unsigned int padding;
 } AMVaeRows;
 
 typedef struct AMVaeUnfold {
@@ -15,7 +16,7 @@ typedef struct AMVaeUnfold {
 } AMVaeUnfold;
 
 typedef struct AMVaeOverlap {
-    unsigned int first_col;
+    unsigned int first_offset;
     unsigned int col_rows;
     unsigned int output_start;
     unsigned int output_rows;

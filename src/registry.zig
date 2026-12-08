@@ -128,7 +128,7 @@ pub const Bundles = struct {
         self.storage = .{
             try sa3.Backend.discover(allocator, io, config.models_dir, config.precision),
             try sa3_small.Backend.discover(allocator, io, config.models_dir, config.precision),
-            try yue2.Backend.discover(allocator, io, config.models_dir, config.yue2_dir),
+            try yue2.Backend.discover(allocator, io, config.models_dir, config.yue2_dir, config.precision),
         };
         inline for (&self.storage) |*model| try registry.add(model.backend());
     }

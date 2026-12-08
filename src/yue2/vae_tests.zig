@@ -80,7 +80,7 @@ test "YuE2 VAE whole and core-64 stereo match Ruach CPU and Metal at tile seams"
     defer f.deinit();
     const ctx = try context();
     defer ctx.deinit();
-    const engine = try vae.Engine.init(allocator, ctx, path);
+    const engine = try vae.Engine.init(allocator, ctx, path, .fp32);
     defer engine.deinit();
     try testing.expectError(error.InvalidVaeShape, vae.VaeSession.init(&engine, &.{}, .{}));
     try testing.expectError(error.InvalidVaeShape, vae.VaeSession.init(&engine, &.{1}, .{}));
@@ -113,7 +113,7 @@ test "YuE2 VAE decodes the four-second instrumental latent to finite stereo PCM"
     defer f.deinit();
     const ctx = try context();
     defer ctx.deinit();
-    const engine = try vae.Engine.init(allocator, ctx, path);
+    const engine = try vae.Engine.init(allocator, ctx, path, .fp32);
     defer engine.deinit();
     const source = try f.loadTensor(f32, "e2e_inst_4s/output.vae");
     defer source.deinit();
@@ -133,7 +133,7 @@ test "YuE2 VAE warm interior tile and thirty-second clip benchmark" {
     defer allocator.free(path);
     const ctx = try context();
     defer ctx.deinit();
-    const engine = try vae.Engine.init(allocator, ctx, path);
+    const engine = try vae.Engine.init(allocator, ctx, path, .fp32);
     defer engine.deinit();
 
     // Two full cores and a trailing halo. The first advance warms the decoder
@@ -183,4 +183,42 @@ test "YuE2 VAE warm interior tile and thirty-second clip benchmark" {
         "  Projected by total latent frames decoded with halos: 30 s {d:.1} ms, 180 s {d:.1} ms\n", .{
         measured_ms, clip.scratchBytes(), interior_ms * work30 / interior_frames, interior_ms * work180 / interior_frames,
     });
+}
+
+test "YuE2 fast residual convolutions preserve stereo signal at tile seams" {
+    @setFloatMode(.strict);
+    const path = try modelPath();
+    defer allocator.free(path);
+    const f = try fixtures();
+    defer f.deinit();
+    const ctx = try context();
+    defer ctx.deinit();
+    const source = try f.loadTensor(f32, "e2e_inst_4s/output.vae");
+    defer source.deinit();
+    const strict = try vae.Engine.init(allocator, ctx, path, .fp32);
+    defer strict.deinit();
+    const fast = try vae.Engine.init(allocator, ctx, path, .mlx_gpu_fixture);
+    defer fast.deinit();
+    try testing.expect(fast.residentBytes() < strict.residentBytes());
+    var reference = try decode(&strict, source.data, 64);
+    defer reference.deinit();
+    var candidate = try decode(&fast, source.data, 64);
+    defer candidate.deinit();
+
+    var signal: f64 = 0;
+    var noise: f64 = 0;
+    var power: f64 = 0;
+    var dot: f64 = 0;
+    for (reference.output, candidate.output) |x, y| {
+        const a: f64 = x;
+        const b: f64 = y;
+        signal += a * a;
+        power += b * b;
+        dot += a * b;
+        noise += (a - b) * (a - b);
+    }
+    const snr = 10 * @log10(signal / noise);
+    const cosine = dot / @sqrt(signal * power);
+    std.debug.print("  fast stereo vs strict: {d:.2} dB SNR, cosine {d:.10}\n", .{ snr, cosine });
+    try testing.expect(snr >= 55 and cosine >= 0.99999);
 }

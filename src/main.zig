@@ -7,7 +7,6 @@ const JobRunner = @import("job_runner.zig").JobRunner;
 const MetalCtx = @import("metal.zig").MetalCtx;
 const Precision = @import("same_l.zig").Precision;
 const server = @import("server.zig");
-const yue2 = @import("yue2_backend.zig");
 
 const Command = enum { info, generate, verify, bench, serve };
 
@@ -172,10 +171,6 @@ fn execute(init: std.process.Init) !void {
     }
     const model = params.get(.model) orelse api.default_model;
     const backend = registry.storage[registry.find(model) orelse return error.UnknownModel].backend;
-    if (params.get(.cot)) |cot| {
-        if (!std.mem.eql(u8, model, yue2.id)) return error.UnsupportedCot;
-        bundles.storage[2].cot = std.meta.stringToEnum(yue2.Cot, cot) orelse return error.InvalidCot;
-    }
     const metal = try MetalCtx.init(path);
     defer metal.deinit();
     if (command == .info) {
@@ -222,6 +217,7 @@ fn generate(ctx: api.Context, backend: api.AudioBackend, args: Args, loras_dir: 
         .options = .{
             .loras = args.loras[0..args.num_loras],
             .lyrics = args.get(.lyrics),
+            .cot = if (args.get(.cot)) |cot| std.meta.stringToEnum(api.Cot, cot) orelse return error.InvalidCot else null,
             .dual_cfg = if (dual_audio) |audio| .{ .audio = audio, .lyrics = dual_lyrics.? } else null,
             .negative_prompt = args.get(.@"negative-prompt"),
             .seconds = try args.float(f64, .seconds),

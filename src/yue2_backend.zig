@@ -71,6 +71,7 @@ const Resident = struct {
 
 pub const Backend = struct {
     location: Location,
+    precision: vae.Precision,
     cot: Cot = .full,
     missing: [components.len][]const u8 = undefined,
     missing_count: usize = 0,
@@ -78,17 +79,17 @@ pub const Backend = struct {
     active: ?*Job = null,
     cache_enabled: bool = true,
 
-    pub fn discover(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8, yue2_dir: []const u8) !Backend {
-        if (yue2_dir.len != 0) return probe(allocator, io, .{ .dir = yue2_dir });
-        const nested = try probe(allocator, io, .{ .dir = models_dir, .nested = true });
+    pub fn discover(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8, yue2_dir: []const u8, precision: vae.Precision) !Backend {
+        if (yue2_dir.len != 0) return probe(allocator, io, precision, .{ .dir = yue2_dir });
+        const nested = try probe(allocator, io, precision, .{ .dir = models_dir, .nested = true });
         if (nested.missing_count == 0) return nested;
-        const direct = try probe(allocator, io, .{ .dir = models_dir });
+        const direct = try probe(allocator, io, precision, .{ .dir = models_dir });
         if (direct.missing_count < nested.missing_count) return direct;
         return nested;
     }
 
-    fn probe(allocator: std.mem.Allocator, io: std.Io, location: Location) !Backend {
-        var self: Backend = .{ .location = location };
+    fn probe(allocator: std.mem.Allocator, io: std.Io, precision: vae.Precision, location: Location) !Backend {
+        var self: Backend = .{ .location = location, .precision = precision };
         for (components) |name| {
             if (location.dir.len != 0) {
                 const path = try location.path(allocator, name);
@@ -127,7 +128,7 @@ pub const Backend = struct {
             .max_seconds = 480,
             .duration_semantics = .max_eos,
             .accepted_input_roles = &.{ .prompt, .lyrics },
-            .supports = .{ .lyrics = true, .steps = true, .cfg = true, .dual_cfg = true },
+            .supports = .{ .lyrics = true, .steps = true, .cfg = true, .dual_cfg = true, .cot = true },
             .defaults = defaults,
             .available = self.missing_count == 0,
             .missing_components = self.missing[0..self.missing_count],
@@ -238,7 +239,7 @@ const Options = struct {
         const cfg = o.dual_cfg orelse if (o.cfg) |scalar| api.DualCfg{ .audio = scalar, .lyrics = scalar } else defaults.dual_cfg.?;
         if (!std.math.isFinite(cfg.audio) or !std.math.isFinite(cfg.lyrics) or cfg.audio < 0 or cfg.lyrics < 0)
             return error.InvalidArGuidance;
-        return .{ .style = request.prompt, .cot = cot, .lyrics = lyrics, .seconds = o.seconds orelse defaults.seconds, .steps = steps, .cfg = cfg };
+        return .{ .style = request.prompt, .cot = o.cot orelse cot, .lyrics = lyrics, .seconds = o.seconds orelse defaults.seconds, .steps = steps, .cfg = cfg };
     }
 
     fn resources(self: Options) !api.ResourceEstimate {
@@ -440,7 +441,7 @@ const Job = struct {
             const resident = &self.owner.loaded.?;
             if (resident.vae_engine == null) {
                 const start: std.Io.Clock.Timestamp = .now(self.ctx.io, .awake);
-                resident.vae_engine = try vae.Engine.init(self.ctx.allocator, self.ctx.metal, resident.paths[1]);
+                resident.vae_engine = try vae.Engine.init(self.ctx.allocator, self.ctx.metal, resident.paths[1], self.owner.precision);
                 self.timings.tower_load_ms += api.elapsedMs(start, self.ctx.io);
             }
             self.vae_session = try .init(&resident.vae_engine.?, self.latents.?, .{});

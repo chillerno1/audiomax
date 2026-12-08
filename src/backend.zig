@@ -4,11 +4,13 @@ const std = @import("std");
 const MetalCtx = @import("metal.zig").MetalCtx;
 
 pub const default_model = "stable-audio-3-medium";
+pub const Cot = @import("qwen_bpe.zig").Cot;
 pub const max_audio_bytes = 64 << 20;
 
 pub const Capabilities = struct {
     loras: bool = false,
     lyrics: bool = false,
+    cot: bool = false,
     negative_prompt: bool = false,
     steps: bool = false,
     cfg: bool = false,
@@ -53,6 +55,7 @@ pub const LoraSpec = struct { name: []const u8, strength: f32 = 1 };
 pub const Options = struct {
     loras: []const LoraSpec = &.{},
     lyrics: ?[]const u8 = null,
+    cot: ?Cot = null,
     negative_prompt: ?[]const u8 = null,
     seconds: ?f64 = null,
     steps: ?u32 = null,
@@ -100,6 +103,7 @@ pub const Request = struct {
         for (o.loras) |spec| if (!std.math.isFinite(spec.strength) or spec.strength < -2 or spec.strength > 4) return error.InvalidLoraStrength;
         const seconds = o.seconds orelse model.defaults.seconds;
         if (!std.math.isFinite(seconds) or seconds < 1 or seconds > model.max_seconds) return error.InvalidDuration;
+        if (o.cot != null and !s.cot) return error.UnsupportedCot;
         if (o.lyrics != null and !s.lyrics) return error.UnsupportedLyrics;
         if (o.negative_prompt != null and !s.negative_prompt) return error.UnsupportedNegativePrompt;
         if (o.steps != null and !s.steps) return error.UnsupportedSteps;

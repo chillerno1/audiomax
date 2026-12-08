@@ -43,7 +43,7 @@ const Mock = struct {
             .max_seconds = 300,
             .duration_semantics = if (self.ar) .max_eos else .exact,
             .accepted_input_roles = if (self.ar) &.{ .prompt, .lyrics } else &.{ .prompt, .init_audio },
-            .supports = .{ .lyrics = self.ar, .dual_cfg = self.ar, .audio_to_audio = !self.ar },
+            .supports = .{ .lyrics = self.ar, .dual_cfg = self.ar, .cot = self.ar, .audio_to_audio = !self.ar },
             .defaults = .{ .seconds = 1 },
         };
     }
@@ -76,6 +76,8 @@ const Mock = struct {
 
     fn startJob(ptr: *anyopaque, ctx: api.Context, request: api.Request) !api.AudioJob {
         const self: *Mock = @ptrCast(@alignCast(ptr));
+        if (self.ar and eql(request.prompt, "song")) try testing.expectEqual(@as(?api.Cot, .melody), request.options.cot);
+        if (self.ar and eql(request.prompt, "hold")) try testing.expectEqual(@as(?api.Cot, .off), request.options.cot);
         const job = try ctx.allocator.create(MockJob);
         job.* = .{ .model = self, .request = request, .allocator = ctx.allocator };
         return .{ .ptr = job, .vtable = &.{ .advance = MockJob.advance, .cancel = MockJob.cancel, .deinit = MockJob.deinit } };
@@ -249,11 +251,21 @@ test "HTTP jobs serve diffusion and autoregressive backends with SSE, cancellati
         try testing.expect(std.mem.find(u8, reply.body(), "\"duration_semantics\":\"max_eos\"") != null);
         try testing.expect(std.mem.find(u8, reply.body(), "\"sample_rate\":48000") != null);
         try testing.expect(std.mem.find(u8, reply.body(), "\"lyrics\":true") != null);
+        try testing.expect(std.mem.find(u8, reply.body(), "\"cot\":true") != null);
     }
     {
         const reply = try post(&listener, &runner, "{\"prompt\":\"music\",\"options\":{\"lyrics\":\"test\"}}");
         defer reply.deinit();
         try check(reply, "HTTP/1.1 400", "UnsupportedLyrics");
+    }
+    for ([_]struct { body: []const u8, reason: []const u8 }{
+        .{ .body = "{\"prompt\":\"music\",\"options\":{\"cot\":\"off\"}}", .reason = "UnsupportedCot" },
+        .{ .body = "{\"prompt\":\"music\",\"cot\":\"unknown\"}", .reason = "InvalidCot" },
+        .{ .body = "{\"prompt\":\"music\",\"cot\":\"full\",\"options\":{\"cot\":\"off\"}}", .reason = "DuplicateOption" },
+    }) |case| {
+        const reply = try exchange(&listener, &runner, "POST", "/v1/jobs", case.body, "");
+        defer reply.deinit();
+        try check(reply, "HTTP/1.1 400", case.reason);
     }
     {
         const reply = try post(&listener, &runner, "{\"prompt\":\"music\",\"options\":{\"unknown\":true}}");
@@ -306,7 +318,7 @@ test "HTTP jobs serve diffusion and autoregressive backends with SSE, cancellati
         try testing.expect(std.mem.find(u8, reply.header(), "X-AudioMax-Seed: 42") != null);
     }
     {
-        const reply = try exchange(&listener, &runner, "POST", "/v1/audio/generate?sync=true", "{\"model\":\"mock-lyrics\",\"prompt\":\"song\",\"lyrics\":\"hello\"}", "");
+        const reply = try exchange(&listener, &runner, "POST", "/v1/jobs?sync=true", "{\"model\":\"mock-lyrics\",\"prompt\":\"song\",\"lyrics\":\"hello\",\"cot\":\"melody\"}", "");
         defer reply.deinit();
         try checkWav(reply, 48000, "mock-lyrics");
     }
@@ -322,7 +334,7 @@ test "HTTP jobs serve diffusion and autoregressive backends with SSE, cancellati
         try check(reply, "HTTP/1.1 404", "ResultNotFound");
     }
     {
-        const reply = try post(&listener, &runner, "{\"model\":\"mock-lyrics\",\"prompt\":\"hold\",\"options\":{\"lyrics\":\"test\",\"dual_cfg\":{\"lyrics\":2,\"audio\":3}}}");
+        const reply = try post(&listener, &runner, "{\"model\":\"mock-lyrics\",\"prompt\":\"hold\",\"options\":{\"cot\":\"off\",\"lyrics\":\"test\",\"dual_cfg\":{\"lyrics\":2,\"audio\":3}}}");
         defer reply.deinit();
         try check(reply, "HTTP/1.1 202", "\"job_id\":\"3\"");
         var state = runner.get(3).?;
@@ -449,21 +461,21 @@ test "YuE2 discovery probes nested and direct directories and validates componen
 
     try nested.writeFile(io, .{ .sub_path = yue2_common.backbone_file, .data = "fixture" });
     try nested.writeFile(io, .{ .sub_path = yue2_common.vae_file, .data = "" });
-    var probe = try yue2.Backend.discover(allocator, io, root, "");
+    var probe = try yue2.Backend.discover(allocator, io, root, "", .fp32);
     try testing.expect(!probe.backend().describe().available);
     try testing.expectEqual(@as(usize, 1), probe.backend().describe().missing_components.len);
     try testing.expectEqualStrings(yue2_common.vae_file, probe.backend().describe().missing_components[0]);
 
     try nested.writeFile(io, .{ .sub_path = yue2_common.vae_file, .data = "fixture" });
-    probe = try yue2.Backend.discover(allocator, io, root, "");
+    probe = try yue2.Backend.discover(allocator, io, root, "", .fp32);
     try testing.expect(probe.backend().describe().available);
     const direct = try std.fs.path.join(allocator, &.{ root, "YuE2-RS-FTW-4.6B" });
     defer allocator.free(direct);
-    probe = try yue2.Backend.discover(allocator, io, direct, "");
+    probe = try yue2.Backend.discover(allocator, io, direct, "", .fp32);
     try testing.expect(probe.backend().describe().available);
 
     try tmp.dir.createDir(io, yue2_common.backbone_file, .default_dir);
-    probe = try yue2.Backend.discover(allocator, io, root, root);
+    probe = try yue2.Backend.discover(allocator, io, root, root, .fp32);
     const descriptor = probe.backend().describe();
     try testing.expect(!descriptor.available);
     try testing.expectEqual(@as(usize, 2), descriptor.missing_components.len);
@@ -472,7 +484,7 @@ test "YuE2 discovery probes nested and direct directories and validates componen
 }
 
 test "YuE2 estimates validate request limits and account for text and guidance" {
-    var model = try yue2.Backend.discover(allocator, io, "", "");
+    var model = try yue2.Backend.discover(allocator, io, "", "", .fp32);
     const backend = model.backend();
     var request: api.Request = .{ .model = yue2.id, .prompt = "Instrumental piano" };
     const base = try backend.estimate(request);
@@ -480,7 +492,12 @@ test "YuE2 estimates validate request limits and account for text and guidance" 
     const without_score = try backend.estimate(request);
     try testing.expect(without_score.estimated_units < base.estimated_units);
     try testing.expect(without_score.scratch_bytes < base.scratch_bytes);
+    request.options.cot = .full;
+    try testing.expectEqual(base, try backend.estimate(request));
     model.cot = .full;
+    request.options.cot = .off;
+    try testing.expectEqual(without_score, try backend.estimate(request));
+    request.options.cot = null;
     request.options.lyrics = "";
     try testing.expectEqual(base, try backend.estimate(request));
     request.options.lyrics = "This is a song.";
@@ -563,7 +580,7 @@ test "live YuE2 reuses towers and returns to sequential execution under a smalle
     const metal = try @import("metal.zig").MetalCtx.init(metallib);
     defer metal.deinit();
     const ctx: api.Context = .{ .allocator = allocator, .io = io, .metal = metal };
-    var model = try yue2.Backend.discover(allocator, io, "", dir);
+    var model = try yue2.Backend.discover(allocator, io, "", dir, .fp32);
     model.cot = .off;
     var registry: registry_mod.ModelRegistry = .{};
     try registry.add(model.backend());
@@ -634,6 +651,13 @@ test "live HTTP YuE2 renders, cancels and shares the working-set budget with bot
     var listener = try loopback.listen(io, .{});
     defer listener.deinit(io);
 
+    for ([_][]const u8{ api.default_model, small_id }) |id| {
+        const body = try std.fmt.allocPrint(allocator, "{{\"model\":\"{s}\",\"prompt\":\"piano\",\"options\":{{\"cot\":\"off\"}}}}", .{id});
+        defer allocator.free(body);
+        const reply = try post(&listener, &runner, body);
+        defer reply.deinit();
+        try check(reply, "HTTP/1.1 400", "UnsupportedCot");
+    }
     {
         const too_large = "{\"model\":\"" ++ yue2.id ++ "\",\"prompt\":\"ambient\",\"seconds\":480,\"lyrics\":\"a song\"}";
         const reply = try post(&listener, &runner, too_large);
